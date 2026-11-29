@@ -22,5 +22,6 @@ export const TAP_AFTER_HOLD_MS = 500
 export const RESULT_MS = 4000
 export const MIC_WINDOW_MS = 6000
 export const MIC_SILENCE_MS = 1000
-export const MIC_WINDOWS = 3
+/** Reopen the mic for another try only when at least this much of the 6 s window is left. */
+export const MIC_MIN_REOPEN_MS = 1500
 export const MAX_PCM_BYTES = 6 * 16000 * 2

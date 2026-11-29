@@ -142,6 +142,8 @@ export interface ShortModel {
   count: number
   voice: string | null
   saving: boolean
+  /** The mic is listening, or can still listen in this screen's 6 s window. */
+  canSpeak: boolean
 }
 
 export function shortFrame(m: ShortModel): Frame {
@@ -151,7 +153,7 @@ export function shortFrame(m: ShortModel): Frame {
     center(String(m.count)),
     '',
     m.saving ? 'Saving...' : (m.voice ?? ''),
-    `Say it or scroll${DOT}Tap to confirm`,
+    m.canSpeak ? `Say it or scroll${DOT}Tap to confirm` : `Scroll to set it${DOT}Tap to confirm`,
     'Hold to cancel',
   ]
   return { header: `SHORT${DOT}${m.pick.item}${DOT}need ${m.pick.need}`, body: lines }
@@ -172,7 +174,24 @@ export function shortResultFrame(r: ShortResult): Frame {
   return { header: `${r.item}: ${r.found} of ${r.need} picked`, body: lines }
 }
 
-export function packingFrame(state: StateResponse, cursor: number, flash: string | null): Frame {
+/** Item lines that fit above the hint on one packing page. */
+const PACK_LINES = BODY_LINES - 1
+
+function packLines(o: OrderView): string[] {
+  const picked = o.lines.reduce((n, l) => n + l.picked, 0)
+  if (picked === 0) return ['Nothing to pack. Tap to mark short']
+  return o.lines.map(l => {
+    const mark = l.picked > 0 ? MARK.picked : MARK.open
+    return fit(`${mark} ${l.item} ${qty(l.picked)}${l.short > 0 ? ` (${l.short} short)` : ''}`)
+  })
+}
+
+/** Pages an order needs, so every line is seen before "Tap when packed". */
+export function packPages(o: OrderView): number {
+  return Math.max(1, Math.ceil(packLines(o).length / PACK_LINES))
+}
+
+export function packingFrame(state: StateResponse, cursor: number, page: number, flash: string | null): Frame {
   const orders = state.orders
   const handled = orders.filter(o => o.status !== 'open').length
   if (cursor >= orders.length) {
@@ -180,26 +199,24 @@ export function packingFrame(state: StateResponse, cursor: number, flash: string
     return {
       header: `PACK${DOT}${handled} of ${orders.length} handled`,
       body: left === 0
-        ? [`All ${orders.length} handled. Tap to finish`]
-        : [`${plural(left, 'order')} not packed yet.`, 'Tap to go to the next one', '', 'Or scroll orders'],
+        ? [`All ${orders.length} handled. Tap to finish`, ...(flash ? ['', flash] : [])]
+        : [`${plural(left, 'order')} not packed yet.`, 'Tap to go to the next one', '', 'Or scroll orders', ...(flash ? ['', flash] : [])],
     }
   }
   const o: OrderView = orders[cursor]
-  const header = `PACK ${cursor + 1} of ${orders.length}${DOT}${o.orderNo}${DOT}${o.first}`
+  const header = fit(`PACK ${cursor + 1} of ${orders.length}${DOT}${o.orderNo}${DOT}${o.first}`)
+  const all = packLines(o)
+  const pages = packPages(o)
+  const p = Math.max(0, Math.min(page, pages - 1))
+  const lines = all.slice(p * PACK_LINES, (p + 1) * PACK_LINES)
+  const at = pages > 1 ? `${DOT}${p + 1}/${pages}` : ''
   const picked = o.lines.reduce((n, l) => n + l.picked, 0)
-  const lines: string[] = []
-  if (picked === 0) {
-    lines.push('Nothing to pack. Tap to mark short')
-  } else {
-    for (const l of o.lines) {
-      const mark = l.picked > 0 ? MARK.picked : MARK.open
-      lines.push(`${mark} ${l.item} ${qty(l.picked)}${l.short > 0 ? ` (${l.short} short)` : ''}`)
-    }
-  }
   let hint: string
-  if (o.status === 'packed') hint = `Packed${DOT}Scroll orders`
-  else if (o.status === 'short') hint = `Marked short${DOT}Scroll orders`
-  else hint = picked === 0 ? 'Scroll orders' : `Tap when packed${DOT}Scroll orders`
+  if (p < pages - 1) hint = `Tap for more${at}`
+  else if (o.status === 'packed') hint = `Packed${DOT}Scroll orders${at}`
+  else if (o.status === 'short') hint = `Marked short${DOT}Scroll orders${at}`
+  else if (picked === 0) hint = `Scroll orders${at}`
+  else hint = pages > 1 ? `Tap when packed${at}` : `Tap when packed${DOT}Scroll orders`
   return { header, body: withHint(lines, flash ?? hint) }
 }
 

@@ -1,19 +1,19 @@
 // The Tote glasses app: screens, gestures, polling and the action queue.
 import type { EvenAppBridge, EvenHubEvent } from '@evenrealities/even_hub_sdk'
 import type { NoteView, OrderView, PickView, ShortResult, StateResponse, Summary } from './api-types'
-import { Api, ApiFailure } from './api'
-import { POLL_MS, RESULT_MS, MIC_WINDOWS } from './config'
+import { Api, ApiFailure, newActionKey } from './api'
+import { MIC_MIN_REOPEN_MS, MIC_WINDOW_MS, POLL_MS, RESULT_MS } from './config'
 import { GestureReader, type Gesture } from './input'
 import { Lens } from './lens'
 import { log } from './log'
-import { MicWindow, type MicEnd } from './mic'
+import { MicWindow, rawSpeakerRole, type MicEnd } from './mic'
 import * as S from './screens'
 import { clearToken, loadToken, saveToken } from './token'
 import { mirrorLens, setStatus } from './ui'
 
 type Screen =
   | { kind: 'boot' }
-  | { kind: 'setup'; pairingId: string; code: string; setupUrl: string; expiresAt: number }
+  | { kind: 'setup'; pairingId: string; secret: string; code: string; setupUrl: string; expiresAt: number }
   | { kind: 'pairWait'; message: string }
   | { kind: 'ready'; message: string | null }
   | { kind: 'picking' }
@@ -44,6 +44,8 @@ export class App {
   private state: StateResponse | null = null
   private pickCursor = 0
   private packCursor = 0
+  /** Page within the current order on the packing screen. */
+  private packPage = 0
   private flash: { text: string; until: number } | null = null
   private devError: { text: string; until: number } | null = null
   private offline = false
@@ -67,7 +69,8 @@ export class App {
   private screenTimer: ReturnType<typeof setTimeout> | null = null
   private flashTimer: ReturnType<typeof setTimeout> | null = null
   private mic: MicWindow | null = null
-  private micWindowsLeft = 0
+  /** The short screen's one listening window ends at this time (ms); 0 when it's closed for good. */
+  private micDeadline = 0
   private gestures = new GestureReader()
   private closed = false
 
@@ -114,7 +117,7 @@ export class App {
       this.setOffline(false)
       if ('token' in res) return this.paired(res.token)
       const expiresAt = typeof res.expiresAt === 'number' ? res.expiresAt : Date.parse(res.expiresAt)
-      this.go({ kind: 'setup', pairingId: res.pairingId, code: res.code, setupUrl: res.setupUrl, expiresAt })
+      this.go({ kind: 'setup', pairingId: String(res.pairingId), secret: res.pairingSecret, code: res.code, setupUrl: res.setupUrl, expiresAt })
       this.pairTimer = setTimeout(() => void this.pollPairing(), 2000)
     } catch (err) {
       log(`pair start failed: ${String(err)}`)
@@ -129,13 +132,17 @@ export class App {
     const s = this.screen
     if (s.kind !== 'setup') return
     try {
-      const res = await this.api.pairStatus(s.pairingId)
+      const res = await this.api.pairStatus(s.pairingId, s.secret)
       this.setOffline(false)
       if (this.screen !== s) return
       if (res.status === 'paired' && res.token) return this.paired(res.token)
       if (res.status === 'expired' || Date.now() > s.expiresAt) return this.pair()
     } catch (err) {
       this.setOffline(err instanceof ApiFailure && err.kind === 'network')
+      // The server no longer knows this pairing (or its secret): start a new one.
+      if (err instanceof ApiFailure && err.kind === 'http' && (err.status === 403 || err.status === 404)) {
+        if (this.screen === s) return this.pair()
+      }
     }
     this.render()
     if (this.screen === s) this.pairTimer = setTimeout(() => void this.pollPairing(), 2000)
@@ -265,9 +272,19 @@ export class App {
 
   // ───────────────────────── events ─────────────────────────
 
+  private loggedAudioShape = false
+
   onEvent(event: EvenHubEvent): void {
     const audio = event.audioEvent
-    if (audio?.audioPcm) this.mic?.feed(audio.audioPcm, audio.speakerRole)
+    if (audio?.audioPcm) {
+      const role = rawSpeakerRole(event)
+      if (!this.loggedAudioShape) {
+        this.loggedAudioShape = true
+        const raw = (event as { jsonData?: Record<string, unknown> }).jsonData
+        log(`first audio frame: raw keys [${raw ? Object.keys(raw).join(', ') : 'none'}], role sent: ${role ?? 'none'}, SDK role: ${audio.speakerRole}`)
+      }
+      this.mic?.feed(audio.audioPcm, role)
+    }
     const g = this.gestures.read(event)
     if (g) this.onGesture(g)
   }
@@ -331,7 +348,8 @@ export class App {
     this.starting = true
     this.go({ kind: 'ready', message: resume ? 'Resuming...' : 'Reading the Sheet...' })
     try {
-      const res = await this.api.start()
+      // Each attempt is its own action: a refused start (writes pending) must not be replayed.
+      const res = await this.api.start(newActionKey())
       this.setOffline(false)
       this.state = null
       this.applyState(res, true)
@@ -339,6 +357,15 @@ export class App {
     } catch (err) {
       if (this.isAuth(err)) return
       if (err instanceof ApiFailure && err.kind === 'network') this.setOffline(true)
+      if (err instanceof ApiFailure && err.body?.error === 'writes_pending') {
+        // The last session's changes are still on their way to the Sheet. Try again by itself.
+        const screen: Screen = { kind: 'ready', message: err.lensMessage ?? 'Saving the last session...' }
+        this.go(screen)
+        this.later(() => {
+          if (this.screen === screen) void this.tapReady()
+        }, POLL_MS)
+        return
+      }
       this.go({ kind: 'ready', message: err instanceof ApiFailure && err.kind === 'network' ? 'Tap to try again' : errorText(err) })
     } finally {
       this.starting = false
@@ -350,6 +377,7 @@ export class App {
     if (!s) return
     if (s.phase === 'packing') {
       this.packCursor = this.nextUnhandled(-1)
+      this.packPage = 0
       this.go({ kind: 'packing' })
     } else {
       this.pickCursor = this.nextOpen(-1)
@@ -402,9 +430,10 @@ export class App {
     this.pendingPicks.set(pick.id, to)
     if (to === 'picked') this.pickCursor = this.nextOpen(this.pickCursor)
     this.render()
+    const key = newActionKey()
     this.enqueue({
       label: `toggle ${pick.sku} -> ${to}`,
-      run: () => this.api.toggle(pick.id, to),
+      run: () => this.api.toggle(pick.id, to, key),
       settle: () => {
         if (this.pendingPicks.get(pick.id) === to) this.pendingPicks.delete(pick.id)
       },
@@ -415,13 +444,15 @@ export class App {
   private startPacking(): void {
     const nav = this.nav
     this.showFlash('Starting packing...')
+    const key = newActionKey()
     this.enqueue({
       label: 'pack',
-      run: () => this.api.pack(),
+      run: () => this.api.pack(key),
       done: () => {
         if (this.nav !== nav) return
         this.flash = null
         this.packCursor = this.nextUnhandled(-1)
+        this.packPage = 0
         this.go({ kind: 'packing' })
       },
       fail: err => {
@@ -438,7 +469,8 @@ export class App {
     const max = Math.max(0, pick.need - 1)
     const start = pick.status === 'short' && pick.found !== null ? pick.found : pick.shortDefault
     this.go({ kind: 'short', pickId: pick.id, count: clamp(start, 0, max), voice: null, listening: false, saving: false })
-    this.micWindowsLeft = MIC_WINDOWS
+    // One listening window per opening of the short screen, 6 s in all.
+    this.micDeadline = Date.now() + MIC_WINDOW_MS
     void this.listen()
   }
 
@@ -470,9 +502,11 @@ export class App {
     this.closeMic()
     this.render()
     const nav = this.nav
+    // A new key per confirmation: a deliberate recount is a new action; a retry of this one is not.
+    const key = newActionKey()
     this.enqueue({
       label: `short ${pick.sku} found ${found}`,
-      run: () => this.api.short(pick.id, found),
+      run: () => this.api.short(pick.id, found, key),
       done: res => {
         if (this.nav !== nav) return
         const result = (res as { result?: ShortResult }).result
@@ -502,9 +536,11 @@ export class App {
 
   private async listen(): Promise<void> {
     const s = this.screen
-    if (s.kind !== 'short' || s.saving || this.micWindowsLeft <= 0 || this.mic) return
-    this.micWindowsLeft--
-    const mic = new MicWindow(this.bridge, end => void this.heard(s, end))
+    if (s.kind !== 'short' || s.saving || this.mic) return
+    // The window never outlives the 6 s the screen opened with.
+    const left = this.micDeadline - Date.now()
+    if (left < MIC_MIN_REOPEN_MS) return
+    const mic = new MicWindow(this.bridge, end => void this.heard(s, end), left)
     this.mic = mic
     s.listening = true
     this.render()
@@ -514,7 +550,7 @@ export class App {
       s.listening = false
       if (this.screen === s) {
         s.voice = 'Mic not available. Scroll instead'
-        this.micWindowsLeft = 0
+        this.micDeadline = 0
         this.render()
       }
     }
@@ -536,8 +572,13 @@ export class App {
         if (res.understood && n >= 0 && n <= pick.need - 1) {
           s.count = n
           s.voice = `Heard: "${res.transcript.trim()}"`
+          // Voice set the count; the tap confirms it. Nothing more to listen for.
+          this.micDeadline = 0
+        } else if (end.guess && !res.transcript.trim()) {
+          // A guessed window that held no words: nothing was said, so say nothing.
+          s.voice = null
         } else {
-          s.voice = "Didn't catch that. Scroll or say it again"
+          s.voice = "Didn't catch that"
         }
       } catch (err) {
         if (this.screen !== s) return
@@ -545,18 +586,23 @@ export class App {
         if (err instanceof ApiFailure && err.lensMessage) {
           // The server can't hear at all (e.g. "Mic not available. Scroll instead"): stop listening.
           s.voice = err.lensMessage
-          this.micWindowsLeft = 0
+          this.micDeadline = 0
         } else {
-          s.voice = "Didn't catch that. Scroll or say it again"
+          s.voice = "Didn't catch that"
         }
       }
     }
     this.render()
-    if (this.screen === s && !s.saving) void this.listen()
+    // Another utterance is welcome only inside the same 6 s window.
+    if (this.screen === s && !s.saving && this.micTimeLeft()) void this.listen()
+  }
+
+  private micTimeLeft(): boolean {
+    return this.micDeadline - Date.now() >= MIC_MIN_REOPEN_MS
   }
 
   private closeMic(): void {
-    this.micWindowsLeft = 0
+    this.micDeadline = 0
     const mic = this.mic
     this.mic = null
     mic?.stop()
@@ -572,11 +618,29 @@ export class App {
     return orders.length
   }
 
+  /** Pages the order at `index` takes on the lens; the finish row has one. */
+  private pagesOf(index: number): number {
+    const o = this.view()?.orders[index]
+    return o ? S.packPages(o) : 1
+  }
+
   private onPacking(g: Gesture): void {
     const orders = this.view()?.orders ?? []
-    if (g === 'up') this.packCursor = Math.max(0, this.packCursor - 1)
-    else if (g === 'down') this.packCursor = Math.min(orders.length, this.packCursor + 1)
-    else if (g === 'tap') return this.tapPack(orders)
+    if (g === 'down') {
+      // Next page of this order, then the next order.
+      if (this.packPage < this.pagesOf(this.packCursor) - 1) this.packPage++
+      else if (this.packCursor < orders.length) {
+        this.packCursor++
+        this.packPage = 0
+      }
+    } else if (g === 'up') {
+      // Previous page, then the previous order's last page.
+      if (this.packPage > 0) this.packPage--
+      else if (this.packCursor > 0) {
+        this.packCursor--
+        this.packPage = this.pagesOf(this.packCursor) - 1
+      }
+    } else if (g === 'tap') return this.tapPack(orders)
     else return
     this.render()
   }
@@ -586,10 +650,17 @@ export class App {
       const next = this.nextUnhandled(-1)
       if (next < orders.length) {
         this.packCursor = next
+        this.packPage = 0
         this.render()
         return
       }
       return this.finish()
+    }
+    // The wearer must see every line before packing: a tap on an earlier page shows the next one.
+    if (this.packPage < this.pagesOf(this.packCursor) - 1) {
+      this.packPage++
+      this.render()
+      return
     }
     const o = orders[this.packCursor]
     if (o.status !== 'open') {
@@ -603,9 +674,10 @@ export class App {
     const picked = o.lines.reduce((n, l) => n + l.picked, 0)
     const status: OrderView['status'] = o.isShort || picked === 0 ? 'short' : 'packed'
     this.pendingOrders.set(o.id, status)
+    const key = newActionKey()
     this.enqueue({
       label: `packed ${o.orderNo}`,
-      run: () => this.api.packed(o.id),
+      run: () => this.api.packed(o.id, key),
       settle: () => {
         if (this.pendingOrders.get(o.id) === status) this.pendingOrders.delete(o.id)
       },
@@ -617,6 +689,7 @@ export class App {
       return
     }
     this.packCursor = this.nextUnhandled(this.packCursor)
+    this.packPage = 0
     this.render()
   }
 
@@ -638,9 +711,10 @@ export class App {
 
   private decideNote(noteId: number, orderId: number, status: 'approved' | 'skipped'): void {
     this.pendingNotes.set(noteId, status)
+    const key = newActionKey()
     this.enqueue({
       label: `note ${noteId} ${status}`,
-      run: () => (status === 'approved' ? this.api.approve(noteId) : this.api.skip(noteId)),
+      run: () => (status === 'approved' ? this.api.approve(noteId, key) : this.api.skip(noteId, key)),
       settle: () => {
         if (this.pendingNotes.get(noteId) === status) this.pendingNotes.delete(noteId)
       },
@@ -648,15 +722,19 @@ export class App {
     })
     const idx = this.view()?.orders.findIndex(o => o.id === orderId) ?? -1
     this.packCursor = this.nextUnhandled(idx)
+    this.packPage = 0
     this.go({ kind: 'packing' })
   }
 
   private finish(): void {
+    if (this.finishing) return
     this.finishing = true
-    this.showFlash('Finishing...')
+    // The server waits for queued Sheet writes before it answers, so this can take a few seconds.
+    this.showFlash('Finishing...', 15000)
+    const key = newActionKey()
     this.enqueue({
       label: 'finish',
-      run: () => this.api.finish(),
+      run: () => this.api.finish(key),
       keepScreen: true,
       done: res => {
         const { summary, state } = res as { summary: Summary; state: StateResponse }
@@ -685,13 +763,13 @@ export class App {
     this.render()
   }
 
-  private showFlash(text: string): void {
-    this.flash = { text, until: Date.now() + 2500 }
+  private showFlash(text: string, ms = 2500): void {
+    this.flash = { text, until: Date.now() + ms }
     if (this.flashTimer) clearTimeout(this.flashTimer)
     this.flashTimer = setTimeout(() => {
       this.flashTimer = null
       this.render()
-    }, 2600)
+    }, ms + 100)
     this.render()
   }
 
@@ -712,6 +790,7 @@ export class App {
     if (!s) return
     this.pickCursor = clamp(this.pickCursor, 0, s.picks.length)
     this.packCursor = clamp(this.packCursor, 0, s.orders.length)
+    this.packPage = clamp(this.packPage, 0, this.pagesOf(this.packCursor) - 1)
   }
 
   private render(): void {
@@ -752,12 +831,14 @@ export class App {
         const pick = this.shortPick()
         if (!pick) return S.bootFrame()
         const voice = sc.voice ?? (sc.listening ? 'Listening...' : null)
-        return S.shortFrame({ pick, count: sc.count, voice, saving: sc.saving })
+        // Once the 6 s window is over, the mic stays closed until the screen opens again.
+        const canSpeak = sc.listening || this.micTimeLeft()
+        return S.shortFrame({ pick, count: sc.count, voice, saving: sc.saving, canSpeak })
       }
       case 'result':
         return S.shortResultFrame(sc.result)
       case 'packing':
-        return s ? S.packingFrame(s, Math.min(this.packCursor, s.orders.length), flash) : S.bootFrame()
+        return s ? S.packingFrame(s, Math.min(this.packCursor, s.orders.length), this.packPage, flash) : S.bootFrame()
       case 'note': {
         const note = s?.notes.find(n => n.id === sc.noteId) ?? null
         const order = s?.orders.find(o => o.id === sc.orderId)

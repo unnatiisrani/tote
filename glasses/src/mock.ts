@@ -33,12 +33,15 @@ const ROWS: Row[] = [
   { date: '2026-11-29', order: '#1046', customer: 'Dev Kapoor', sku: 'BAG-JUT', qty: 1 },
 ]
 
-// Extra rows for ?mock=edge: a pick for five orders, a low Sheet count, an unknown SKU.
+// Extra rows for ?mock=edge: a pick for five orders, a low Sheet count, unknown SKUs, and
+// #1050 with ten lines, more than one packing page holds.
 const EDGE_ROWS: Row[] = [
   { date: '2026-11-29', order: '#1047', customer: 'Zoya Ali', sku: 'MUG-WHT', qty: 1 },
   { date: '2026-11-29', order: '#1048', customer: 'Arjun Nair', sku: 'MUG-WHT', qty: 1 },
   { date: '2026-11-29', order: '#1049', customer: 'Tara Sen', sku: 'MUG-WHT', qty: 1 },
   { date: '2026-11-29', order: '#1049', customer: 'Tara Sen', sku: 'KEY-RNG', qty: 1 },
+  ...['BAG-JUT', 'TWL-STR', 'CST-CRK', 'MUG-BLU', 'MUG-WHT', 'BWL-TEA', 'CDL-SND', 'PLT-SML', 'KEY-RNG', 'TAG-GFT']
+    .map(sku => ({ date: '2026-11-29', order: '#1050', customer: 'Neel Roy', sku, qty: 1 })),
 ]
 
 interface Line { orderId: number; pickId: number; qty: number; got: number }
@@ -191,9 +194,10 @@ export function createMockFetch(mode: string): FetchLike {
     if (path === '/api/pair/start') {
       if (mode !== 'pair') return json({ token: 'mock-token', sheetTitle: 'Clay & Co. stock' })
       pairPolls = 0
-      return json({ pairingId: 'p1', code: '4F7K2Q', expiresAt: Date.now() + 10 * 60000, setupUrl: 'https://tote-demo-long-subdomain-name.trycloudflare.com/setup' })
+      return json({ pairingId: 'p1', pairingSecret: 'mock-secret', code: '4F7K2Q', expiresAt: Date.now() + 10 * 60000, setupUrl: 'https://tote-demo-long-subdomain-name.trycloudflare.com/setup' })
     }
     if (path === '/api/pair/status') {
+      if ((init.headers as Record<string, string> | undefined)?.['X-Pairing-Secret'] !== 'mock-secret') return json({ error: 'forbidden' }, 403)
       pairPolls++
       return json(pairPolls >= 4 ? { status: 'paired', token: 'mock-token', sheetTitle: 'Clay & Co. stock' } : { status: 'waiting' })
     }

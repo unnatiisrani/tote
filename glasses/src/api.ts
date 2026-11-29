@@ -20,7 +20,7 @@ export class ApiFailure extends Error {
 }
 
 export type PairStart =
-  | { pairingId: string; code: string; expiresAt: string | number; setupUrl: string }
+  | { pairingId: string | number; pairingSecret: string; code: string; expiresAt: string | number; setupUrl: string }
   | { token: string; sheetTitle: string }
 
 export interface PairStatus {
@@ -36,15 +36,39 @@ export interface VoiceCount {
 }
 
 const TIMEOUT_MS = 10000
+/** Finish waits on the server for queued Sheet writes, up to about 8 s. */
+const FINISH_TIMEOUT_MS = 12000
+
+/**
+ * A random key for one user action. Retries of that action reuse it, so the server applies
+ * it once. Built with getRandomValues: crypto.randomUUID needs a secure context, and a QR
+ * sideload serves the app over plain http.
+ */
+export function newActionKey(): string {
+  const b = new Uint8Array(16)
+  crypto.getRandomValues(b)
+  return Array.from(b, x => x.toString(16).padStart(2, '0')).join('')
+}
+
+interface CallOptions {
+  body?: unknown
+  raw?: Uint8Array
+  /** Idempotency-Key for a mutating call. */
+  key?: string
+  headers?: Record<string, string>
+  timeoutMs?: number
+}
 
 export class Api {
   token: string | null = null
 
   constructor(private fetcher: FetchLike = (u, i) => fetch(u, i)) {}
 
-  private async call<T>(method: string, path: string, body?: unknown, raw?: Uint8Array): Promise<T> {
-    const headers: Record<string, string> = {}
+  private async call<T>(method: string, path: string, opts: CallOptions = {}): Promise<T> {
+    const { body, raw } = opts
+    const headers: Record<string, string> = { ...opts.headers }
     if (this.token && !path.startsWith('/api/pair/')) headers.Authorization = `Bearer ${this.token}`
+    if (opts.key) headers['Idempotency-Key'] = opts.key
     let payload: BodyInit | undefined
     if (raw) {
       headers['Content-Type'] = 'application/octet-stream'
@@ -54,7 +78,7 @@ export class Api {
       payload = JSON.stringify(body)
     }
     const ctrl = new AbortController()
-    const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS)
+    const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? TIMEOUT_MS)
     let res: Response
     try {
       res = await this.fetcher(`${SERVER_URL}${path}`, { method, headers, body: payload, signal: ctrl.signal })
@@ -78,37 +102,38 @@ export class Api {
   pairStart(): Promise<PairStart> {
     return this.call('POST', '/api/pair/start')
   }
-  pairStatus(pairingId: string): Promise<PairStatus> {
-    return this.call('GET', `/api/pair/status?pairingId=${encodeURIComponent(pairingId)}`)
+  /** Only the device that started the pairing holds its secret, so only it gets the token. */
+  pairStatus(pairingId: string, secret: string): Promise<PairStatus> {
+    return this.call('GET', `/api/pair/status?pairingId=${encodeURIComponent(pairingId)}`, { headers: { 'X-Pairing-Secret': secret } })
   }
   state(): Promise<StateResponse> {
     return this.call('GET', '/api/state')
   }
-  start(): Promise<StateResponse> {
-    return this.call('POST', '/api/session/start')
+  start(key: string): Promise<StateResponse> {
+    return this.call('POST', '/api/session/start', { key })
   }
-  toggle(pickId: number, to: 'picked' | 'open'): Promise<StateResponse> {
-    return this.call('POST', `/api/picks/${pickId}/toggle`, { to })
+  toggle(pickId: number, to: 'picked' | 'open', key: string): Promise<StateResponse> {
+    return this.call('POST', `/api/picks/${pickId}/toggle`, { body: { to }, key })
   }
-  short(pickId: number, found: number): Promise<StateResponse & { result: ShortResult }> {
-    return this.call('POST', `/api/picks/${pickId}/short`, { found })
+  short(pickId: number, found: number, key: string): Promise<StateResponse & { result: ShortResult }> {
+    return this.call('POST', `/api/picks/${pickId}/short`, { body: { found }, key })
   }
   voiceCount(pickId: number, pcm: Uint8Array): Promise<VoiceCount> {
-    return this.call('POST', `/api/voice/count?pickId=${pickId}`, undefined, pcm)
+    return this.call('POST', `/api/voice/count?pickId=${pickId}`, { raw: pcm })
   }
-  pack(): Promise<StateResponse> {
-    return this.call('POST', '/api/session/pack')
+  pack(key: string): Promise<StateResponse> {
+    return this.call('POST', '/api/session/pack', { key })
   }
-  packed(orderId: number): Promise<StateResponse> {
-    return this.call('POST', `/api/orders/${orderId}/packed`)
+  packed(orderId: number, key: string): Promise<StateResponse> {
+    return this.call('POST', `/api/orders/${orderId}/packed`, { key })
   }
-  approve(noteId: number): Promise<StateResponse> {
-    return this.call('POST', `/api/notes/${noteId}/approve`)
+  approve(noteId: number, key: string): Promise<StateResponse> {
+    return this.call('POST', `/api/notes/${noteId}/approve`, { key })
   }
-  skip(noteId: number): Promise<StateResponse> {
-    return this.call('POST', `/api/notes/${noteId}/skip`)
+  skip(noteId: number, key: string): Promise<StateResponse> {
+    return this.call('POST', `/api/notes/${noteId}/skip`, { key })
   }
-  finish(): Promise<{ summary: Summary; state: StateResponse }> {
-    return this.call('POST', '/api/session/finish')
+  finish(key: string): Promise<{ summary: Summary; state: StateResponse }> {
+    return this.call('POST', '/api/session/finish', { key, timeoutMs: FINISH_TIMEOUT_MS })
   }
 }

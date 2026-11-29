@@ -64,8 +64,8 @@ Before packing, put the server's HTTPS origin in `app.json` under `network.white
 
 | Gesture | Picking | Short | Packing | Note |
 | --- | --- | --- | --- | --- |
-| Swipe down / up | Cursor down / up | Count down / up | Next / previous order | Nothing |
-| Tap | Picked, undo, or the row's action | Confirm the count | Mark packed | Approve |
+| Swipe down / up | Cursor down / up | Count down / up | Next / previous page, then order | Nothing |
+| Tap | Picked, undo, or the row's action | Confirm the count | Next page, or mark packed on the last page | Approve |
 | Hold | Short screen for this pick | Cancel | Nothing | Skip |
 | Double tap | Exit (`shutDownPageContainer(1)`) | Exit | Exit | Exit |
 
@@ -73,6 +73,10 @@ The app ignores a tap within 1.5 s of a scroll, because the G2 sometimes reports
 
 ### Reliability
 
-- Picking, packing and note taps update the lens at once, then go through a queue that sends one action at a time. A network failure retries the same action with backoff, so a tap is never lost. Each action is safe to repeat: a toggle always sends its target state.
+- Picking, packing and note taps update the lens at once, then go through a queue that sends one action at a time. A network failure retries the same action with backoff, so a tap is never lost. Each action carries an `Idempotency-Key` made once per tap and reused on every retry, so the server applies it once even when a reply is lost. A deliberate recount is a new action with a new key.
+- An order with more lines than fit on the lens is paged. The wearer sees every line before "Tap when packed", which appears only on the last page.
+- Pairing: the glasses keep a random pairing secret from `POST /api/pair/start` in memory, and send it with every status poll, so only the device that showed the code can collect the token.
 - During a session the app polls `GET /api/state` every 3 seconds, with a single guarded timer. It redraws only when the version, the notice or the waiting-changes count changes.
-- The mic opens only on the short screen. It closes after 6 seconds, after 1 second of silence that follows speech, when the screen closes, or when the app goes to the background. A spoken count only moves the number; the tap confirms it.
+- The mic opens only on the short screen, for one 6-second window per opening of that screen. It closes after 6 seconds, after 1 second of silence that follows speech, when the screen closes, or when the app goes to the background. If a phrase wasn't understood and at least 1.5 s of the window is left, it listens again for the rest of that window, never longer. Once the window is over, the lens says "Scroll to set it"; holding again reopens the short screen with a new window. A spoken count only moves the number; the tap confirms it.
+- Speech detection compares each 100 ms frame with the room's level, taken from the quietest frame so far. A count said straight after the hold, while the room is still being measured, is still sent to speech-to-text once a second of quiet follows it, or when the window ends.
+- When the host labels audio frames with a speaker role, only the wearer's own speech (`self`) is kept. Frames that carry no role at all are kept: the simulator sends none, and the SDK reports such frames as `unknown`.

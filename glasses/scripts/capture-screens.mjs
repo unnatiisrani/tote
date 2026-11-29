@@ -74,5 +74,5 @@ await input('click', 700)
 await input('click', 700)
 await input('click', 900)
 await shot('14-all-handled')
-await input('click', 2000)
+await input('click', 5000) // finish waits for queued Sheet writes
 await shot('15-finished')
