@@ -70,6 +70,7 @@ await shot('12-packing-short-order')
 await input('click', 1200) // #1043 -> note
 await shot('13-note')
 await input('click', 1500) // approve
+await settle() // the next tap is dropped while the note screen closes
 await input('click', 700)
 await input('click', 700)
 await input('click', 900)
