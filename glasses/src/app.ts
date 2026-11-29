@@ -1,0 +1,815 @@
+// The Tote glasses app: screens, gestures, polling and the action queue.
+import type { EvenAppBridge, EvenHubEvent } from '@evenrealities/even_hub_sdk'
+import type { NoteView, OrderView, PickView, ShortResult, StateResponse, Summary } from './api-types'
+import { Api, ApiFailure } from './api'
+import { POLL_MS, RESULT_MS, MIC_WINDOWS } from './config'
+import { GestureReader, type Gesture } from './input'
+import { Lens } from './lens'
+import { log } from './log'
+import { MicWindow, type MicEnd } from './mic'
+import * as S from './screens'
+import { clearToken, loadToken, saveToken } from './token'
+import { mirrorLens, setStatus } from './ui'
+
+type Screen =
+  | { kind: 'boot' }
+  | { kind: 'setup'; pairingId: string; code: string; setupUrl: string; expiresAt: number }
+  | { kind: 'pairWait'; message: string }
+  | { kind: 'ready'; message: string | null }
+  | { kind: 'picking' }
+  | { kind: 'short'; pickId: number; count: number; voice: string | null; listening: boolean; saving: boolean }
+  | { kind: 'result'; result: ShortResult }
+  | { kind: 'packing' }
+  | { kind: 'note'; noteId: number; orderId: number }
+  | { kind: 'finished'; summary: Summary }
+  | { kind: 'error'; message: string }
+
+interface Action {
+  label: string
+  run: () => Promise<unknown>
+  /** Called with the response. Most return a StateResponse, which is applied first. */
+  done?: (res: unknown) => void
+  /** Drops this action's optimistic overlay, on success or failure. */
+  settle?: () => void
+  /** Called when the server refused the action. */
+  fail?: (err: ApiFailure) => void
+  /** Don't apply the response's state before done() (finish: its state is already 'ready'). */
+  keepScreen?: boolean
+}
+
+const SESSION_SCREENS = new Set<Screen['kind']>(['picking', 'short', 'result', 'packing', 'note'])
+
+export class App {
+  private screen: Screen = { kind: 'boot' }
+  private state: StateResponse | null = null
+  private pickCursor = 0
+  private packCursor = 0
+  private flash: { text: string; until: number } | null = null
+  private devError: { text: string; until: number } | null = null
+  private offline = false
+  /** Bumped on every screen change; async work checks it before navigating. */
+  private nav = 0
+  private stateKey = ''
+  /** A finish is on its way; a poll that already sees phase 'ready' must not leave the screen. */
+  private finishing = false
+  private tapBlockedUntil = 0
+
+  // Optimistic changes not yet confirmed by the server.
+  private pendingPicks = new Map<number, PickView['status']>()
+  private pendingOrders = new Map<number, OrderView['status']>()
+  private pendingNotes = new Map<number, NoteView['status']>()
+
+  private queue: Action[] = []
+  private draining = false
+  private pollTimer: ReturnType<typeof setInterval> | null = null
+  private polling = false
+  private pairTimer: ReturnType<typeof setTimeout> | null = null
+  private screenTimer: ReturnType<typeof setTimeout> | null = null
+  private flashTimer: ReturnType<typeof setTimeout> | null = null
+  private mic: MicWindow | null = null
+  private micWindowsLeft = 0
+  private gestures = new GestureReader()
+  private closed = false
+
+  constructor(
+    private bridge: EvenAppBridge,
+    private lens: Lens,
+    private api: Api,
+  ) {}
+
+  // ───────────────────────── start and pairing ─────────────────────────
+
+  async start(): Promise<void> {
+    this.render()
+    const token = await loadToken(this.bridge)
+    if (!token) return this.pair()
+    this.api.token = token
+    await this.loadReady(null)
+  }
+
+  private async loadReady(message: string | null): Promise<void> {
+    this.go({ kind: 'ready', message })
+    try {
+      const s = await this.api.state()
+      this.setOffline(false)
+      this.applyState(s, true)
+    } catch (err) {
+      if (this.isAuth(err)) return
+      if (err instanceof ApiFailure && err.kind === 'network') {
+        this.setOffline(true)
+        this.later(() => this.screen.kind === 'ready' && void this.loadReady(message), POLL_MS)
+      } else {
+        this.go({ kind: 'ready', message: errorText(err) })
+      }
+    }
+  }
+
+  private async pair(): Promise<void> {
+    this.stopPolling()
+    this.api.token = null
+    if (this.pairTimer) clearTimeout(this.pairTimer)
+    this.go({ kind: 'pairWait', message: 'Getting a setup code...' })
+    try {
+      const res = await this.api.pairStart()
+      this.setOffline(false)
+      if ('token' in res) return this.paired(res.token)
+      const expiresAt = typeof res.expiresAt === 'number' ? res.expiresAt : Date.parse(res.expiresAt)
+      this.go({ kind: 'setup', pairingId: res.pairingId, code: res.code, setupUrl: res.setupUrl, expiresAt })
+      this.pairTimer = setTimeout(() => void this.pollPairing(), 2000)
+    } catch (err) {
+      log(`pair start failed: ${String(err)}`)
+      this.setOffline(err instanceof ApiFailure && err.kind === 'network')
+      this.go({ kind: 'pairWait', message: errorText(err) })
+      this.pairTimer = setTimeout(() => void this.pair(), 3000)
+    }
+  }
+
+  private async pollPairing(): Promise<void> {
+    this.pairTimer = null
+    const s = this.screen
+    if (s.kind !== 'setup') return
+    try {
+      const res = await this.api.pairStatus(s.pairingId)
+      this.setOffline(false)
+      if (this.screen !== s) return
+      if (res.status === 'paired' && res.token) return this.paired(res.token)
+      if (res.status === 'expired' || Date.now() > s.expiresAt) return this.pair()
+    } catch (err) {
+      this.setOffline(err instanceof ApiFailure && err.kind === 'network')
+    }
+    this.render()
+    if (this.screen === s) this.pairTimer = setTimeout(() => void this.pollPairing(), 2000)
+  }
+
+  private async paired(token: string): Promise<void> {
+    const kept = await saveToken(this.bridge, token)
+    log(kept ? 'paired; token stored' : 'paired; token kept for this run only')
+    this.api.token = token
+    await this.loadReady(null)
+  }
+
+  /** On a 401, forget the token and pair again. Returns true when it did. */
+  private isAuth(err: unknown): boolean {
+    if (err instanceof ApiFailure && err.kind === 'auth') {
+      log('server says the token is not valid; pairing again')
+      this.queue = []
+      void clearToken(this.bridge)
+      void this.pair()
+      return true
+    }
+    return false
+  }
+
+  // ───────────────────────── state ─────────────────────────
+
+  private applyState(s: StateResponse, force: boolean): void {
+    const bucket = s.unsaved.waiting > 0 && s.unsaved.oldestAgeSec > 20 ? s.unsaved.waiting : 0
+    const key = `${s.version}|${s.phase}|${s.notice ?? ''}|${bucket}`
+    if (!force && key === this.stateKey) return
+    this.stateKey = key
+    this.state = s
+    // The session ended elsewhere (or was finished): back to ready.
+    // ('done' is left to the finish action, which shows the summary.)
+    if (SESSION_SCREENS.has(this.screen.kind) && s.phase === 'ready' && !this.finishing) {
+      this.go({ kind: 'ready', message: null })
+      return
+    }
+    this.clampCursors()
+    this.render()
+  }
+
+  /** The server state with optimistic changes on top. */
+  private view(): StateResponse | null {
+    const s = this.state
+    if (!s) return null
+    if (!this.pendingPicks.size && !this.pendingOrders.size && !this.pendingNotes.size) return s
+    return {
+      ...s,
+      picks: s.picks.map(p => (this.pendingPicks.has(p.id) ? { ...p, status: this.pendingPicks.get(p.id)! } : p)),
+      orders: s.orders.map(o => (this.pendingOrders.has(o.id) ? { ...o, status: this.pendingOrders.get(o.id)! } : o)),
+      notes: s.notes.map(n => (this.pendingNotes.has(n.id) ? { ...n, status: this.pendingNotes.get(n.id)! } : n)),
+    }
+  }
+
+  private startPolling(): void {
+    if (this.pollTimer !== null) return
+    this.pollTimer = setInterval(() => void this.pollOnce(), POLL_MS)
+  }
+
+  private stopPolling(): void {
+    if (this.pollTimer !== null) clearInterval(this.pollTimer)
+    this.pollTimer = null
+  }
+
+  private async pollOnce(): Promise<void> {
+    if (this.polling || !this.api.token) return
+    this.polling = true
+    try {
+      const s = await this.api.state()
+      if (!this.queue.length) this.setOffline(false)
+      this.applyState(s, false)
+    } catch (err) {
+      if (this.isAuth(err)) return
+      if (err instanceof ApiFailure && err.kind === 'network') this.setOffline(true)
+    } finally {
+      this.polling = false
+    }
+  }
+
+  // ───────────────────────── action queue ─────────────────────────
+  // Actions run one at a time, in order. A network failure retries the same action with
+  // backoff, so a tap is never lost; every action is safe to repeat.
+
+  private enqueue(action: Action): void {
+    this.queue.push(action)
+    void this.drain()
+  }
+
+  private async drain(): Promise<void> {
+    if (this.draining) return
+    this.draining = true
+    let delay = 1000
+    try {
+      while (this.queue.length && !this.closed) {
+        const a = this.queue[0]
+        try {
+          const res = await a.run()
+          this.queue.shift()
+          delay = 1000
+          if (this.offline) this.setOffline(false)
+          a.settle?.()
+          const state = stateOf(res)
+          if (state && !a.keepScreen) this.applyState(state, true)
+          a.done?.(res)
+        } catch (err) {
+          if (this.isAuth(err)) return
+          if (err instanceof ApiFailure && err.kind === 'network') {
+            log(`${a.label}: no connection, retrying in ${delay} ms`)
+            this.setOffline(true)
+            await sleep(delay)
+            delay = Math.min(delay * 2, 8000)
+            continue
+          }
+          this.queue.shift()
+          a.settle?.()
+          log(`${a.label} refused: ${String(err)}`)
+          if (err instanceof ApiFailure) a.fail?.(err)
+          void this.pollOnce()
+          this.render()
+        }
+      }
+    } finally {
+      this.draining = false
+    }
+  }
+
+  // ───────────────────────── events ─────────────────────────
+
+  onEvent(event: EvenHubEvent): void {
+    const audio = event.audioEvent
+    if (audio?.audioPcm) this.mic?.feed(audio.audioPcm, audio.speakerRole)
+    const g = this.gestures.read(event)
+    if (g) this.onGesture(g)
+  }
+
+  private onGesture(g: Gesture): void {
+    log(`gesture ${g} on ${this.screen.kind}`)
+    if (g === 'double') {
+      // Exit only. Clean up on SYSTEM_EXIT_EVENT, since the wearer can still cancel.
+      void this.bridge.shutDownPageContainer(1)
+      return
+    }
+    if (g === 'exit') return this.cleanup()
+    if (g === 'background') {
+      this.closeMic()
+      return
+    }
+    if (g === 'foreground') {
+      if (this.screen.kind === 'ready') void this.loadReady(null)
+      else void this.pollOnce()
+      return
+    }
+    if (this.devError) {
+      this.devError = null
+      this.render()
+    }
+    if (g === 'tap' && Date.now() < this.tapBlockedUntil) return
+    switch (this.screen.kind) {
+      case 'ready':
+        if (g === 'tap') void this.tapReady()
+        return
+      case 'picking':
+        return this.onPicking(g)
+      case 'short':
+        return this.onShort(g)
+      case 'result':
+        if (g === 'tap') this.leaveResult()
+        return
+      case 'packing':
+        return this.onPacking(g)
+      case 'note':
+        return this.onNote(g)
+      case 'error':
+        if (g === 'tap') void this.loadReady(null)
+        return
+      default:
+        return
+    }
+  }
+
+  // ───────────────────────── ready ─────────────────────────
+
+  private starting = false
+
+  private async tapReady(): Promise<void> {
+    const s = this.state
+    if (this.starting) return
+    if (!s) return this.loadReady(null)
+    const resume = s.phase === 'picking' || s.phase === 'packing'
+    const afterDone = s.phase === 'done' && !s.preview
+    if (!resume && !afterDone && (!s.preview || s.preview.orders === 0)) return this.loadReady(null)
+    this.starting = true
+    this.go({ kind: 'ready', message: resume ? 'Resuming...' : 'Reading the Sheet...' })
+    try {
+      const res = await this.api.start()
+      this.setOffline(false)
+      this.state = null
+      this.applyState(res, true)
+      this.enterSession()
+    } catch (err) {
+      if (this.isAuth(err)) return
+      if (err instanceof ApiFailure && err.kind === 'network') this.setOffline(true)
+      this.go({ kind: 'ready', message: err instanceof ApiFailure && err.kind === 'network' ? 'Tap to try again' : errorText(err) })
+    } finally {
+      this.starting = false
+    }
+  }
+
+  private enterSession(): void {
+    const s = this.view()
+    if (!s) return
+    if (s.phase === 'packing') {
+      this.packCursor = this.nextUnhandled(-1)
+      this.go({ kind: 'packing' })
+    } else {
+      this.pickCursor = this.nextOpen(-1)
+      this.go({ kind: 'picking' })
+    }
+    this.startPolling()
+  }
+
+  // ───────────────────────── picking ─────────────────────────
+
+  private rows(): S.Row[] {
+    return S.rowsOf(this.view()?.picks ?? [])
+  }
+
+  /** The next open pick after `from`, wrapping round; the action row when none is open. */
+  private nextOpen(from: number): number {
+    const picks = this.view()?.picks ?? []
+    for (let i = from + 1; i < picks.length; i++) if (picks[i].status === 'open') return i
+    for (let i = 0; i <= Math.min(from, picks.length - 1); i++) if (picks[i].status === 'open') return i
+    return picks.length
+  }
+
+  private onPicking(g: Gesture): void {
+    const rows = this.rows()
+    if (g === 'up') this.pickCursor = Math.max(0, this.pickCursor - 1)
+    else if (g === 'down') this.pickCursor = Math.min(rows.length - 1, this.pickCursor + 1)
+    else if (g === 'tap') return this.tapPick(rows[this.pickCursor])
+    else if (g === 'hold') {
+      const row = rows[this.pickCursor]
+      if (row?.kind === 'pick') this.openShort(row.pick)
+      return
+    }
+    this.render()
+  }
+
+  private tapPick(row: S.Row | undefined): void {
+    if (!row) return
+    if (row.kind === 'action') {
+      const open = this.nextOpen(-1)
+      if (open < (this.view()?.picks.length ?? 0)) {
+        this.pickCursor = open
+        this.render()
+        return
+      }
+      return this.startPacking()
+    }
+    const pick = row.pick
+    if (pick.status === 'short') return this.showFlash('Hold to change the count')
+    const to = pick.status === 'open' ? 'picked' : 'open'
+    this.pendingPicks.set(pick.id, to)
+    if (to === 'picked') this.pickCursor = this.nextOpen(this.pickCursor)
+    this.render()
+    this.enqueue({
+      label: `toggle ${pick.sku} -> ${to}`,
+      run: () => this.api.toggle(pick.id, to),
+      settle: () => {
+        if (this.pendingPicks.get(pick.id) === to) this.pendingPicks.delete(pick.id)
+      },
+      fail: err => this.showFlash(err.lensMessage ?? (err.status === 409 ? 'Hold to change the count' : errorText(err))),
+    })
+  }
+
+  private startPacking(): void {
+    const nav = this.nav
+    this.showFlash('Starting packing...')
+    this.enqueue({
+      label: 'pack',
+      run: () => this.api.pack(),
+      done: () => {
+        if (this.nav !== nav) return
+        this.flash = null
+        this.packCursor = this.nextUnhandled(-1)
+        this.go({ kind: 'packing' })
+      },
+      fail: err => {
+        const open = this.nextOpen(-1)
+        if (open < (this.view()?.picks.length ?? 0)) this.pickCursor = open
+        this.showFlash(err.lensMessage ?? errorText(err))
+      },
+    })
+  }
+
+  // ───────────────────────── short ─────────────────────────
+
+  private openShort(pick: PickView): void {
+    const max = Math.max(0, pick.need - 1)
+    const start = pick.status === 'short' && pick.found !== null ? pick.found : pick.shortDefault
+    this.go({ kind: 'short', pickId: pick.id, count: clamp(start, 0, max), voice: null, listening: false, saving: false })
+    this.micWindowsLeft = MIC_WINDOWS
+    void this.listen()
+  }
+
+  private shortPick(): PickView | null {
+    const s = this.screen
+    if (s.kind !== 'short') return null
+    return this.view()?.picks.find(p => p.id === s.pickId) ?? null
+  }
+
+  private onShort(g: Gesture): void {
+    const s = this.screen
+    const pick = this.shortPick()
+    if (s.kind !== 'short' || !pick || s.saving) return
+    const max = Math.max(0, pick.need - 1)
+    if (g === 'up') s.count = clamp(s.count + 1, 0, max)
+    else if (g === 'down') s.count = clamp(s.count - 1, 0, max)
+    else if (g === 'hold') {
+      this.closeMic()
+      this.go({ kind: 'picking' })
+      return
+    } else if (g === 'tap') return this.confirmShort(pick, s.count)
+    this.render()
+  }
+
+  private confirmShort(pick: PickView, found: number): void {
+    const s = this.screen
+    if (s.kind !== 'short') return
+    s.saving = true
+    this.closeMic()
+    this.render()
+    const nav = this.nav
+    this.enqueue({
+      label: `short ${pick.sku} found ${found}`,
+      run: () => this.api.short(pick.id, found),
+      done: res => {
+        if (this.nav !== nav) return
+        const result = (res as { result?: ShortResult }).result
+        const idx = this.view()?.picks.findIndex(p => p.id === pick.id) ?? -1
+        this.pickCursor = this.nextOpen(idx)
+        if (!result) return this.go({ kind: 'picking' })
+        this.go({ kind: 'result', result })
+        this.screenTimer = setTimeout(() => {
+          // A tap meant for the result screen can land just after it closes; don't let it pick.
+          this.tapBlockedUntil = Date.now() + 800
+          this.leaveResult()
+        }, RESULT_MS)
+      },
+      fail: err => {
+        if (this.nav !== nav) return
+        s.saving = false
+        s.voice = err.lensMessage ?? errorText(err)
+        this.render()
+      },
+    })
+  }
+
+  private leaveResult(): void {
+    if (this.screen.kind !== 'result') return
+    this.go({ kind: 'picking' })
+  }
+
+  private async listen(): Promise<void> {
+    const s = this.screen
+    if (s.kind !== 'short' || s.saving || this.micWindowsLeft <= 0 || this.mic) return
+    this.micWindowsLeft--
+    const mic = new MicWindow(this.bridge, end => void this.heard(s, end))
+    this.mic = mic
+    s.listening = true
+    this.render()
+    const ok = await mic.start()
+    if (!ok) {
+      if (this.mic === mic) this.mic = null
+      s.listening = false
+      if (this.screen === s) {
+        s.voice = 'Mic not available. Scroll instead'
+        this.micWindowsLeft = 0
+        this.render()
+      }
+    }
+  }
+
+  private async heard(s: Extract<Screen, { kind: 'short' }>, end: MicEnd): Promise<void> {
+    this.mic = null
+    s.listening = false
+    if (this.screen !== s) return
+    if (end.reason === 'stopped') return this.render()
+    const pick = this.shortPick()
+    if (end.pcm && pick) {
+      s.voice = 'Hearing it...'
+      this.render()
+      try {
+        const res = await this.api.voiceCount(pick.id, end.pcm)
+        if (this.screen !== s || s.saving) return
+        const n = Math.round(res.count)
+        if (res.understood && n >= 0 && n <= pick.need - 1) {
+          s.count = n
+          s.voice = `Heard: "${res.transcript.trim()}"`
+        } else {
+          s.voice = "Didn't catch that. Scroll or say it again"
+        }
+      } catch (err) {
+        if (this.screen !== s) return
+        log(`voice count failed: ${String(err)}`)
+        if (err instanceof ApiFailure && err.lensMessage) {
+          // The server can't hear at all (e.g. "Mic not available. Scroll instead"): stop listening.
+          s.voice = err.lensMessage
+          this.micWindowsLeft = 0
+        } else {
+          s.voice = "Didn't catch that. Scroll or say it again"
+        }
+      }
+    }
+    this.render()
+    if (this.screen === s && !s.saving) void this.listen()
+  }
+
+  private closeMic(): void {
+    this.micWindowsLeft = 0
+    const mic = this.mic
+    this.mic = null
+    mic?.stop()
+  }
+
+  // ───────────────────────── packing ─────────────────────────
+
+  /** The next order not yet handled after `from`, wrapping; the finish row when all are handled. */
+  private nextUnhandled(from: number): number {
+    const orders = this.view()?.orders ?? []
+    for (let i = from + 1; i < orders.length; i++) if (orders[i].status === 'open') return i
+    for (let i = 0; i <= Math.min(from, orders.length - 1); i++) if (orders[i].status === 'open') return i
+    return orders.length
+  }
+
+  private onPacking(g: Gesture): void {
+    const orders = this.view()?.orders ?? []
+    if (g === 'up') this.packCursor = Math.max(0, this.packCursor - 1)
+    else if (g === 'down') this.packCursor = Math.min(orders.length, this.packCursor + 1)
+    else if (g === 'tap') return this.tapPack(orders)
+    else return
+    this.render()
+  }
+
+  private tapPack(orders: OrderView[]): void {
+    if (this.packCursor >= orders.length) {
+      const next = this.nextUnhandled(-1)
+      if (next < orders.length) {
+        this.packCursor = next
+        this.render()
+        return
+      }
+      return this.finish()
+    }
+    const o = orders[this.packCursor]
+    if (o.status !== 'open') {
+      const note = this.noteFor(o)
+      if (o.status === 'short' && note && (note.status === 'drafting' || note.status === 'ready')) {
+        this.go({ kind: 'note', noteId: note.id, orderId: o.id })
+        return
+      }
+      return this.showFlash(o.status === 'packed' ? 'Already packed' : 'Already marked short')
+    }
+    const picked = o.lines.reduce((n, l) => n + l.picked, 0)
+    const status: OrderView['status'] = o.isShort || picked === 0 ? 'short' : 'packed'
+    this.pendingOrders.set(o.id, status)
+    this.enqueue({
+      label: `packed ${o.orderNo}`,
+      run: () => this.api.packed(o.id),
+      settle: () => {
+        if (this.pendingOrders.get(o.id) === status) this.pendingOrders.delete(o.id)
+      },
+      fail: err => this.showFlash(err.lensMessage ?? errorText(err)),
+    })
+    const note = status === 'short' ? this.noteFor(o) : null
+    if (note) {
+      this.go({ kind: 'note', noteId: note.id, orderId: o.id })
+      return
+    }
+    this.packCursor = this.nextUnhandled(this.packCursor)
+    this.render()
+  }
+
+  private noteFor(o: OrderView): NoteView | null {
+    const notes = this.view()?.notes ?? []
+    return notes.find(n => (o.noteId !== null ? n.id === o.noteId : n.orderId === o.id)) ?? null
+  }
+
+  private onNote(g: Gesture): void {
+    const s = this.screen
+    if (s.kind !== 'note') return
+    const note = this.view()?.notes.find(n => n.id === s.noteId) ?? null
+    if (g === 'tap') {
+      if (!note || note.status === 'drafting' || !note.message) return this.showFlash('Still drafting the note')
+      return this.decideNote(s.noteId, s.orderId, 'approved')
+    }
+    if (g === 'hold') return this.decideNote(s.noteId, s.orderId, 'skipped')
+  }
+
+  private decideNote(noteId: number, orderId: number, status: 'approved' | 'skipped'): void {
+    this.pendingNotes.set(noteId, status)
+    this.enqueue({
+      label: `note ${noteId} ${status}`,
+      run: () => (status === 'approved' ? this.api.approve(noteId) : this.api.skip(noteId)),
+      settle: () => {
+        if (this.pendingNotes.get(noteId) === status) this.pendingNotes.delete(noteId)
+      },
+      fail: err => this.showFlash(err.lensMessage ?? errorText(err)),
+    })
+    const idx = this.view()?.orders.findIndex(o => o.id === orderId) ?? -1
+    this.packCursor = this.nextUnhandled(idx)
+    this.go({ kind: 'packing' })
+  }
+
+  private finish(): void {
+    this.finishing = true
+    this.showFlash('Finishing...')
+    this.enqueue({
+      label: 'finish',
+      run: () => this.api.finish(),
+      keepScreen: true,
+      done: res => {
+        const { summary, state } = res as { summary: Summary; state: StateResponse }
+        this.finishing = false
+        this.state = state
+        this.go({ kind: 'finished', summary })
+      },
+      fail: err => {
+        this.finishing = false
+        this.showFlash(err.lensMessage ?? errorText(err))
+      },
+    })
+  }
+
+  // ───────────────────────── rendering ─────────────────────────
+
+  private go(screen: Screen): void {
+    if (this.screenTimer) clearTimeout(this.screenTimer)
+    this.screenTimer = null
+    if (this.screen.kind === 'short' && screen.kind !== 'short') this.closeMic()
+    this.screen = screen
+    this.nav++
+    this.flash = null
+    if (SESSION_SCREENS.has(screen.kind)) this.startPolling()
+    else this.stopPolling()
+    this.render()
+  }
+
+  private showFlash(text: string): void {
+    this.flash = { text, until: Date.now() + 2500 }
+    if (this.flashTimer) clearTimeout(this.flashTimer)
+    this.flashTimer = setTimeout(() => {
+      this.flashTimer = null
+      this.render()
+    }, 2600)
+    this.render()
+  }
+
+  showDevError(text: string): void {
+    this.devError = { text, until: Date.now() + 8000 }
+    this.later(() => this.render(), 8100)
+    this.render()
+  }
+
+  private setOffline(on: boolean): void {
+    if (this.offline === on) return
+    this.offline = on
+    this.render()
+  }
+
+  private clampCursors(): void {
+    const s = this.view()
+    if (!s) return
+    this.pickCursor = clamp(this.pickCursor, 0, s.picks.length)
+    this.packCursor = clamp(this.packCursor, 0, s.orders.length)
+  }
+
+  private render(): void {
+    if (this.closed) return
+    const frame = this.frame()
+    const now = Date.now()
+    if (this.devError && this.devError.until > now) {
+      frame.header = 'DEV ERROR'
+      frame.body = [...S.errorFrame(this.devError.text).body]
+    } else if (!['boot', 'setup', 'pairWait'].includes(this.screen.kind)) {
+      const notice = S.noticeHeader(this.offline, this.view())
+      if (notice) frame.header = notice
+    } else if (this.offline) {
+      frame.header = 'No connection. Retrying'
+    }
+    this.lens.show(frame.header, frame.body)
+    const shown = this.lens.current()
+    mirrorLens(shown.header, shown.body)
+    setStatus(this.screen.kind)
+  }
+
+  private frame(): S.Frame {
+    const sc = this.screen
+    const s = this.view()
+    const flash = this.flash && this.flash.until > Date.now() ? this.flash.text : null
+    switch (sc.kind) {
+      case 'boot':
+        return S.bootFrame()
+      case 'pairWait':
+        return S.pairingWaitFrame(sc.message)
+      case 'setup':
+        return S.setupFrame(sc.setupUrl, sc.code, Math.ceil((sc.expiresAt - Date.now()) / 60000))
+      case 'ready':
+        return S.readyFrame(s, sc.message)
+      case 'picking':
+        return s ? S.pickingFrame(s, Math.min(this.pickCursor, s.picks.length), flash) : S.bootFrame()
+      case 'short': {
+        const pick = this.shortPick()
+        if (!pick) return S.bootFrame()
+        const voice = sc.voice ?? (sc.listening ? 'Listening...' : null)
+        return S.shortFrame({ pick, count: sc.count, voice, saving: sc.saving })
+      }
+      case 'result':
+        return S.shortResultFrame(sc.result)
+      case 'packing':
+        return s ? S.packingFrame(s, Math.min(this.packCursor, s.orders.length), flash) : S.bootFrame()
+      case 'note': {
+        const note = s?.notes.find(n => n.id === sc.noteId) ?? null
+        const order = s?.orders.find(o => o.id === sc.orderId)
+        const f = S.noteFrame(note, order?.orderNo ?? '')
+        if (flash) f.body = [...f.body.slice(0, 7), '', flash]
+        return f
+      }
+      case 'finished':
+        return S.finishedFrame(sc.summary)
+      case 'error':
+        return S.errorFrame(sc.message)
+    }
+  }
+
+  private later(fn: () => void, ms: number): void {
+    setTimeout(() => {
+      if (!this.closed) fn()
+    }, ms)
+  }
+
+  cleanup(): void {
+    if (this.closed) return
+    this.closeMic()
+    this.stopPolling()
+    if (this.pairTimer) clearTimeout(this.pairTimer)
+    if (this.screenTimer) clearTimeout(this.screenTimer)
+    this.closed = true
+    log('app closed')
+  }
+}
+
+function stateOf(res: unknown): StateResponse | null {
+  if (!res || typeof res !== 'object') return null
+  const r = res as Partial<StateResponse> & { state?: StateResponse }
+  if (typeof r.version === 'number' && Array.isArray(r.picks)) return r as StateResponse
+  if (r.state && typeof r.state.version === 'number') return r.state
+  return null
+}
+
+function errorText(err: unknown): string {
+  if (err instanceof ApiFailure) {
+    if (err.lensMessage) return err.lensMessage
+    if (err.kind === 'network') return 'No connection. Retrying'
+    return `Server said ${err.status}. Try again`
+  }
+  return 'Something went wrong. Try again'
+}
+
+function clamp(n: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, n))
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(r => setTimeout(r, ms))
+}

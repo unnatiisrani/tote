@@ -1,0 +1,236 @@
+// What each screen puts on the lens: a header line and body lines. Pure functions of the model.
+import type { NoteView, OrderView, PickView, ReadyPreview, ShortResult, StateResponse, Summary } from './api-types'
+import { BODY_LINES, BUILD, READ_W } from './config'
+import { center, fit, plural, qty, width, wrap } from './text'
+
+export interface Frame {
+  header: string
+  body: string[]
+}
+
+// Marks probed in the simulator: ○ ● → · ! ? all render.
+export const MARK = { open: '○', picked: '●', short: '!', unknown: '?' } as const
+const DOT = ' · '
+/** The orders line drops orders into "+N more" past this width, to stay easy to read. */
+const ORDERS_W = 430
+
+export type Row = { kind: 'pick'; pick: PickView } | { kind: 'action' }
+
+export function rowsOf(picks: PickView[]): Row[] {
+  return [...picks.map(pick => ({ kind: 'pick' as const, pick })), { kind: 'action' as const }]
+}
+
+/** Pins the hint to the bottom line of the body. */
+function withHint(lines: string[], hint: string): string[] {
+  const room = BODY_LINES - 1
+  const top = lines.slice(0, room)
+  while (top.length < room) top.push('')
+  return [...top, hint]
+}
+
+export function bootFrame(): Frame {
+  return { header: 'TOTE', body: ['Starting...'] }
+}
+
+export function setupFrame(setupUrl: string, code: string, minutesLeft: number): Frame {
+  const host = setupUrl.replace(/^https?:\/\//, '')
+  return {
+    header: 'TOTE setup',
+    body: [
+      'On your phone, open',
+      ...wrap(host),
+      `and enter the code  ${code}`,
+      minutesLeft > 0 ? `Code expires in ${plural(minutesLeft, 'min', 'min')}` : 'Code expired. Getting a new one',
+      '',
+      `build ${BUILD}`,
+    ],
+  }
+}
+
+export function pairingWaitFrame(message: string): Frame {
+  return { header: 'TOTE setup', body: [...wrap(message), '', `build ${BUILD}`] }
+}
+
+export function readyFrame(state: StateResponse | null, message: string | null): Frame {
+  const shop = state?.shop.name || state?.shop.sheetTitle || ''
+  const header = shop ? `TOTE${DOT}${shop}` : 'TOTE'
+  const extra = message ? ['', ...wrap(message)] : []
+  if (!state) return { header, body: ['Loading the Sheet...', ...extra] }
+  if (state.phase === 'picking' || state.phase === 'packing') {
+    const what = state.phase === 'packing'
+      ? `packing ${state.counts.ordersHandled} of ${state.counts.orders}`
+      : `${state.counts.picksDone} of ${state.counts.picks} picked`
+    return { header, body: ['A session is open on this device.', '', `Tap to resume${DOT}${what}`, ...extra] }
+  }
+  const p: ReadyPreview | null = state.preview
+  if (!p && state.phase === 'done') {
+    return { header, body: ['Last session finished.', '', 'Tap to start picking', ...extra] }
+  }
+  if (!p || p.orders === 0) {
+    return { header, body: ['No open orders in the Sheet.', 'Tap to check again', ...extra] }
+  }
+  return {
+    header,
+    body: [
+      `${plural(p.orders, 'order')}${DOT}${plural(p.units, 'unit')}${DOT}${plural(p.picks, 'pick')}`,
+      p.oldest ? `Oldest: ${p.oldest.orderNo}, ${p.oldest.label}` : '',
+      '',
+      'Tap to start picking',
+      ...extra,
+    ],
+  }
+}
+
+function shelfOf(pick: PickView): string {
+  return pick.shelf || '-'
+}
+
+export function pickRowText(pick: PickView): string {
+  if (pick.status === 'short') return `${MARK.short} ${shelfOf(pick)}  ${pick.item} ${pick.found ?? 0} of ${pick.need}`
+  if (!pick.known) {
+    const mark = pick.status === 'picked' ? MARK.picked : MARK.unknown
+    return `${mark} ${pick.item} ${qty(pick.need)}`
+  }
+  const mark = pick.status === 'picked' ? MARK.picked : MARK.open
+  return `${mark} ${shelfOf(pick)}  ${pick.item} ${qty(pick.need)}`
+}
+
+/** The line under the current pick: which orders it's for. */
+export function ordersLine(pick: PickView): string {
+  const indent = '     '
+  const part = (o: PickView['orders'][number]) =>
+    pick.status === 'short' && o.got < o.qty ? `${o.orderNo} ${o.got} of ${o.qty}` : `${o.orderNo} ${qty(o.qty)}`
+  const sheet = pick.known && pick.sheetOnHand !== null && pick.sheetOnHand < pick.need && pick.status === 'open'
+    ? `${DOT}sheet: ${pick.sheetOnHand}`
+    : ''
+  for (let shown = Math.min(3, pick.orders.length); shown >= 1; shown--) {
+    const more = pick.orders.length - shown
+    const line = indent + pick.orders.slice(0, shown).map(part).join(DOT) + (more > 0 ? ` +${more} more` : '') + sheet
+    if (width(line) <= ORDERS_W || shown === 1) return line
+  }
+  return indent
+}
+
+export function pickingFrame(state: StateResponse, cursor: number, flash: string | null): Frame {
+  const rows = rowsOf(state.picks)
+  const done = state.picks.filter(p => p.status !== 'open').length
+  const open = state.picks.length - done
+  const header = `PICKING${DOT}${done} of ${state.picks.length} done`
+  const lines: string[] = []
+  const room = BODY_LINES - 1
+  for (let i = cursor; i < rows.length && lines.length < room; i++) {
+    const row = rows[i]
+    const prefix = i === cursor ? '> ' : '  '
+    if (row.kind === 'action') {
+      lines.push(prefix + (open > 0 ? `Start packing${DOT}${open} open` : 'Start packing'))
+      continue
+    }
+    lines.push(prefix + pickRowText(row.pick))
+    if (i === cursor && row.pick.orders.length > 0) lines.push(ordersLine(row.pick))
+  }
+  const row = rows[cursor]
+  let hint: string
+  if (row.kind === 'action') hint = open > 0 ? 'Tap to go to the open pick' : 'Tap to start packing'
+  else if (row.pick.status === 'short') hint = 'Hold to change the count'
+  else if (row.pick.status === 'picked') hint = `Tap to undo${DOT}Hold short`
+  else hint = `Tap picked${DOT}Hold short`
+  return { header, body: withHint(lines, flash ?? hint) }
+}
+
+export interface ShortModel {
+  pick: PickView
+  count: number
+  voice: string | null
+  saving: boolean
+}
+
+export function shortFrame(m: ShortModel): Frame {
+  const lines = [
+    'How many are on the shelf?',
+    '',
+    center(String(m.count)),
+    '',
+    m.saving ? 'Saving...' : (m.voice ?? ''),
+    `Say it or scroll${DOT}Tap to confirm`,
+    'Hold to cancel',
+  ]
+  return { header: `SHORT${DOT}${m.pick.item}${DOT}need ${m.pick.need}`, body: lines }
+}
+
+export function shortResultFrame(r: ShortResult): Frame {
+  const lines: string[] = []
+  const max = BODY_LINES - 2
+  const shown = r.orders.length > max ? r.orders.slice(0, max - 1) : r.orders
+  for (const o of shown) {
+    lines.push(o.got >= o.qty
+      ? `${o.orderNo} gets ${o.got}${DOT}complete`
+      : `${o.orderNo} gets ${o.got} of ${o.qty}${DOT}short ${o.qty - o.got}`)
+  }
+  if (shown.length < r.orders.length) lines.push(`+${r.orders.length - shown.length} more orders`)
+  if (r.drafting.length === 1) lines.push(`Drafting a note for ${r.drafting[0]}`)
+  else if (r.drafting.length > 1) lines.push(`Drafting ${r.drafting.length} notes`)
+  return { header: `${r.item}: ${r.found} of ${r.need} picked`, body: lines }
+}
+
+export function packingFrame(state: StateResponse, cursor: number, flash: string | null): Frame {
+  const orders = state.orders
+  const handled = orders.filter(o => o.status !== 'open').length
+  if (cursor >= orders.length) {
+    const left = orders.length - handled
+    return {
+      header: `PACK${DOT}${handled} of ${orders.length} handled`,
+      body: left === 0
+        ? [`All ${orders.length} handled. Tap to finish`]
+        : [`${plural(left, 'order')} not packed yet.`, 'Tap to go to the next one', '', 'Or scroll orders'],
+    }
+  }
+  const o: OrderView = orders[cursor]
+  const header = `PACK ${cursor + 1} of ${orders.length}${DOT}${o.orderNo}${DOT}${o.first}`
+  const picked = o.lines.reduce((n, l) => n + l.picked, 0)
+  const lines: string[] = []
+  if (picked === 0) {
+    lines.push('Nothing to pack. Tap to mark short')
+  } else {
+    for (const l of o.lines) {
+      const mark = l.picked > 0 ? MARK.picked : MARK.open
+      lines.push(`${mark} ${l.item} ${qty(l.picked)}${l.short > 0 ? ` (${l.short} short)` : ''}`)
+    }
+  }
+  let hint: string
+  if (o.status === 'packed') hint = `Packed${DOT}Scroll orders`
+  else if (o.status === 'short') hint = `Marked short${DOT}Scroll orders`
+  else hint = picked === 0 ? 'Scroll orders' : `Tap when packed${DOT}Scroll orders`
+  return { header, body: withHint(lines, flash ?? hint) }
+}
+
+export function noteFrame(note: NoteView | null, orderNo: string): Frame {
+  const header = `NOTE ${orderNo}${DOT}Tap ok${DOT}Hold skip`
+  if (!note || note.status === 'drafting' || !note.message) return { header, body: ['Drafting the note...'] }
+  return { header, body: wrap(note.message, READ_W) }
+}
+
+export function finishedFrame(s: Summary): Frame {
+  const body = [
+    `Picked ${s.unitsPicked} of ${s.unitsNeeded} units`,
+    s.notesReady > 0 ? `${plural(s.notesReady, 'note')} ready in Messages` : 'No notes to send',
+    ...(s.reorder.length ? wrap(`Reorder: ${s.reorder.join(', ')}`) : ['Nothing to reorder']),
+    'Double-tap to close',
+    '',
+    `build ${BUILD}`,
+  ]
+  return { header: `Done${DOT}${s.packed} packed${DOT}${s.short} short`, body }
+}
+
+export function errorFrame(message: string): Frame {
+  return { header: 'TOTE', body: [...wrap(message), '', 'Double-tap to close'] }
+}
+
+/** Header override for failures, most urgent first. */
+export function noticeHeader(offline: boolean, state: StateResponse | null): string | null {
+  if (offline) return 'No connection. Retrying'
+  if (state?.notice) return fit(state.notice)
+  if (state && state.unsaved.waiting > 0 && state.unsaved.oldestAgeSec > 20) {
+    return `Sheet: ${plural(state.unsaved.waiting, 'change')} waiting`
+  }
+  return null
+}

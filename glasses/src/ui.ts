@@ -1,67 +1,64 @@
-type Status = 'connecting' | 'listening' | 'paused' | 'error'
+// The phone-side page: a small status view for the seller and for debugging.
+import { BUILD, SERVER_URL } from './config'
+import { onLog } from './log'
 
 let statusEl: HTMLDivElement
-let finalEl: HTMLSpanElement
-let interimEl: HTMLSpanElement
+let lensEl: HTMLPreElement
+let logEl: HTMLPreElement
 
-export function mountUi() {
+export function mountUi(): void {
   const app = document.querySelector<HTMLDivElement>('#app')!
   app.innerHTML = `
     <main class="panel">
       <header>
-        <h1>ASR Demo</h1>
-        <div id="status" class="status status-connecting">Connecting…</div>
+        <h1>Tote</h1>
+        <div id="status" class="status">Starting</div>
       </header>
-      <section class="transcript" aria-live="polite">
-        <span id="final"></span><span id="interim" class="interim"></span>
+      <p class="hint">Tote runs on your G2 glasses. Tap the temple to pick, hold for a short shelf, double-tap to exit.</p>
+      <section>
+        <h2>On the lens</h2>
+        <pre id="lens" class="lens"></pre>
       </section>
-      <footer>Tap the glasses temple to pause · double-tap to exit.</footer>
+      <section>
+        <h2>Log</h2>
+        <pre id="log" class="log"></pre>
+      </section>
+      <footer>Build ${BUILD} · ${SERVER_URL}</footer>
     </main>
   `
-  statusEl = app.querySelector<HTMLDivElement>('#status')!
-  finalEl = app.querySelector<HTMLSpanElement>('#final')!
-  interimEl = app.querySelector<HTMLSpanElement>('#interim')!
+  statusEl = app.querySelector('#status')!
+  lensEl = app.querySelector('#lens')!
+  logEl = app.querySelector('#log')!
   injectStyles()
+  onLog(lines => {
+    logEl.textContent = lines.slice(-25).join('\n')
+  })
 }
 
-export function setStatus(kind: Status, text: string) {
-  if (!statusEl) return
-  statusEl.className = `status status-${kind}`
-  statusEl.textContent = text
+export function setStatus(text: string): void {
+  if (statusEl) statusEl.textContent = text
 }
 
-export function setTranscript(finalText: string, interimText: string) {
-  if (!finalEl) return
-  finalEl.textContent = finalText
-  interimEl.textContent = interimText
+export function mirrorLens(header: string, body: string): void {
+  if (lensEl) lensEl.textContent = `${header}\n${body}`
 }
 
-function injectStyles() {
-  // ER brand dark-theme surfaces: #232323 / #2E2E2E / #3E3E3E.
-  // ER OS green (#3CFA44) + signal red (#FF453A) for state chips.
+function injectStyles(): void {
   const css = `
     :root { color-scheme: dark; }
-    html, body { margin: 0; height: 100%; background: #232323; color: #E5E5E5;
-      font: 16px/1.4 -apple-system, BlinkMacSystemFont, 'Helvetica Neue', system-ui, sans-serif;
-      touch-action: manipulation; -webkit-text-size-adjust: 100%;
-      overscroll-behavior: none; }
-    #app { display: flex; height: 100%; }
-    .panel { display: flex; flex-direction: column; gap: 16px;
-      width: 100%; max-width: 640px; margin: 0 auto; padding: 24px; box-sizing: border-box; }
+    html, body { margin: 0; background: #232323; color: #E5E5E5;
+      font: 15px/1.4 -apple-system, BlinkMacSystemFont, 'Helvetica Neue', system-ui, sans-serif; }
+    .panel { max-width: 640px; margin: 0 auto; padding: 20px; box-sizing: border-box;
+      display: flex; flex-direction: column; gap: 14px; }
     header { display: flex; align-items: center; justify-content: space-between; }
-    h1 { font-size: 18px; font-weight: 600; margin: 0; letter-spacing: 0.02em; }
-    .status { font-size: 12px; padding: 4px 10px; border-radius: 999px;
-      border: 1px solid transparent; letter-spacing: 0.04em; text-transform: uppercase; }
-    .status-connecting { color: #A7A7A7; border-color: #3E3E3E; }
-    .status-listening  { color: #3CFA44; border-color: #3CFA44; background: rgba(60,250,68,0.08); }
-    .status-paused     { color: #E5E5E5; border-color: #7B7B7B; background: rgba(229,229,229,0.06); }
-    .status-error      { color: #FF453A; border-color: #FF453A; background: rgba(255,69,58,0.08); }
-    .transcript { flex: 1; overflow: auto; background: #2E2E2E; border: 1px solid #3E3E3E;
-      color: #E5E5E5;
-      border-radius: 12px; padding: 20px; font-size: 18px; line-height: 1.5;
-      min-height: 180px; white-space: pre-wrap; word-break: break-word; }
-    .interim { color: #919191; }
-    footer { font-size: 12px; color: #7B7B7B; text-align: center; }
+    h1 { font-size: 20px; margin: 0; }
+    h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: #919191; margin: 0 0 6px; }
+    .status { font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid #3CFA44; color: #3CFA44; }
+    .hint { color: #A7A7A7; margin: 0; }
+    pre { margin: 0; white-space: pre-wrap; word-break: break-word; border-radius: 10px; padding: 12px; }
+    .lens { background: #000; color: #3CFA44; font: 14px/1.5 ui-monospace, Menlo, monospace; min-height: 120px; }
+    .log { background: #2E2E2E; color: #C7C7C7; font: 11px/1.4 ui-monospace, Menlo, monospace; max-height: 260px; overflow: auto; }
+    footer { font-size: 11px; color: #7B7B7B; text-align: center; }
   `
   const style = document.createElement('style')
   style.textContent = css

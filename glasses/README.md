@@ -1,56 +1,78 @@
-# asr
+# Tote glasses app
 
-Live speech-to-text demo on G2. Mic audio → your chosen STT provider → transcript rendered on the glasses and mirrored in the companion WebView. Includes double-tap-to-exit wiring.
+The Even Hub app for Even Realities G2. It started from the official `asr` template. Every key stays on the Tote server: this bundle holds only the server URL and never calls Google, Anthropic or a speech-to-text provider.
 
-**The STT client itself is a blank stub.** This template has zero vendor code baked in. You pick your own provider (Deepgram, AssemblyAI, Whisper, Soniox, self-hosted, etc.) and wire it up in `src/asr/stt.ts`.
-
-## Run
+## Run it
 
 ```bash
-cp .env.example .env.local   # paste your STT provider's API key into VITE_STT_API_KEY
 npm install
-npm run dev
+npm run dev     # Vite on http://127.0.0.1:5174
+npm run sim     # simulator, automation API on 127.0.0.1:9898
 ```
 
-Then `npm run simulate` (desktop simulator) or `npx evenhub qr --url http://<your-ip>:5173` to test on real glasses.
+The shared launcher does both: run `./Start-G2.command Tote` from `Device Test Setup`.
 
-## First-run expectation
+The server URL comes from `VITE_SERVER_URL` or `PUBLIC_BASE_URL` in the repo root `.env`, and defaults to `http://127.0.0.1:8788`. The build stamp is the git short hash. The setup and finish screens show it.
 
-Until you implement `src/asr/stt.ts`, the companion WebView shows a red error chip: *"STT provider not implemented — open src/asr/stt.ts and wire up your chosen STT service."* That's by design — the scaffold compiles and runs, but the STT handoff throws on startup so you know exactly where to go.
+To run on real glasses, use `npx evenhub qr --url http://<LAN-IP>:5174`. The server must be reachable from the phone over HTTPS, for example through the tunnel.
 
-## What's in here
+### DEV mock server
 
-| File | Purpose |
-|---|---|
-| `src/main.ts` | App entry. Creates the transcript container, starts the mic, routes PCM chunks to `stt.ts`, renders snapshots with a 120ms debounce, handles double-tap exit. |
-| `src/asr/stt.ts` | **Blank stub.** Provider-agnostic `SttClient` interface + `startSttStream()` function. Implement your STT provider here. |
-| `src/ui.ts` | Companion-app UI — status chip, live transcript mirror, dark theme. |
-| `index.html` | WebView host with zoom-locked viewport. |
-| `app.json` | Manifest with `g2-microphone` permission. **No `network` permission by default** — add yours when you pick a provider. |
-| `.env.example` | `VITE_STT_API_KEY=` placeholder for your provider's key. |
+`npm run dev` builds include a fake server on the spec's sample shop, so every screen can be driven without the real server. Point the simulator at one of these URLs:
 
-## Wiring your STT provider
+| URL | What it does |
+| --- | --- |
+| `http://127.0.0.1:5174/?mock=1` | Pairs at once and serves the 6-order sample |
+| `http://127.0.0.1:5174/?mock=pair` | Forgets the token and shows the setup code. It pairs after about 8 seconds |
+| `http://127.0.0.1:5174/?mock=edge` | Adds a pick for five orders, a low Sheet count ("sheet: 2") and a SKU missing from Stock |
 
-1. Open `src/asr/stt.ts`. Replace the `throw` inside `startSttStream` with your provider's logic:
-   - Connect to the provider (WebSocket for streaming, HTTP for batch).
-   - Send the authentication / session-start message.
-   - On each inbound transcript message, build a `SttSnapshot { finalText, interimText, finished }` and call `onSnapshot()`.
-   - Implement `sendPcm(chunk)` to forward each mic chunk. The input is PCM s16le @ 16 kHz, mono — most providers accept this directly; resample if yours doesn't.
-   - Implement `close()` to signal end-of-stream.
+The mock sits behind `import.meta.env.DEV`, so Vite drops it from `dist/`.
 
-2. Paste your API key into `.env.local` as `VITE_STT_API_KEY=...`.
+The simulator can't change its URL after launch, so relaunch it for each mode. A Vite hot reload leaves the simulator's display in a stale state (`createStartUpPageContainer` returns 1), so relaunch the simulator after a code change.
 
-3. Add a `network` permission to `app.json` with your provider's hosts:
+## Pack
 
-   ```json
-   { "name": "network", "desc": "Stream audio to STT.", "whitelist": ["https://api.yourprovider.com", "wss://stream.yourprovider.com"] }
-   ```
+```bash
+npm run pack    # build, check every URL in dist/ against app.json, then evenhub pack -> tote.ehpk
+```
 
-   `evenhub pack` rejects an empty whitelist, which is why this entry isn't in `app.json` by default.
+Before packing, put the server's HTTPS origin in `app.json` under `network.whitelist`. `scripts/check-urls.mjs` fails the pack when `dist/` holds an origin the whitelist doesn't list.
 
-## G2 specifics
+## How it's built
 
-- Mic format: PCM s16le, 16 kHz, mono. Delivered via `event.audioEvent.audioPcm` as `Uint8Array`.
-- Glasses render is debounced to 120 ms — the BLE queue can't keep up with per-token writes.
-- Transcript is trimmed to the last 240 characters to fit the 576x288 text container at default font.
-- **Double-tap the temple** → `shutDownPageContainer(1)` → system exit confirmation dialog.
+| File | Role |
+| --- | --- |
+| `src/main.ts` | Boot: bridge, page, error handlers, the DEV mock switch |
+| `src/app.ts` | Screens, gestures, the 3-second state poll and the action queue |
+| `src/screens.ts` | What each screen puts on the lens. Pure functions |
+| `src/lens.ts` | Two text containers (header and body). Debounced `textContainerUpgrade` with a generation counter |
+| `src/input.ts` | Turns SDK events into gestures, with the tap guards |
+| `src/mic.ts` | One listening window on the short screen, with a voice activity detector |
+| `src/api.ts`, `src/api-types.ts` | Server client and the shared contract. `api-types.ts` is a copy of `server/src/api-types.ts` |
+| `src/token.ts` | Device token in `setLocalStorage`, falling back to `localStorage` |
+| `src/text.ts` | Fits lines to the lens with `@evenrealities/pretext` |
+| `src/ui.ts` | The phone-side status page |
+
+### Lens layout
+
+- The header container is 36 px tall. The body is 252 px and is the only container with `isEventCapture: 1`.
+- Lines are 27 px, so the body holds 9 lines. The hint sits on the last line.
+- Every line is fitted to the lens width and kept under 63 bytes of UTF-8.
+- ○ ● → · ! ? all render in the simulator, so no ASCII fallback is needed.
+
+### Gestures
+
+| Gesture | Picking | Short | Packing | Note |
+| --- | --- | --- | --- | --- |
+| Swipe down / up | Cursor down / up | Count down / up | Next / previous order | Nothing |
+| Tap | Picked, undo, or the row's action | Confirm the count | Mark packed | Approve |
+| Hold | Short screen for this pick | Cancel | Nothing | Skip |
+| Double tap | Exit (`shutDownPageContainer(1)`) | Exit | Exit | Exit |
+
+The app ignores a tap within 1.5 s of a scroll, because the G2 sometimes reports a swipe as a tap. It also ignores a tap within 0.5 s of a long press.
+
+### Reliability
+
+- Picking, packing and note taps update the lens at once, then go through a queue that sends one action at a time. A network failure retries the same action with backoff, so a tap is never lost. Each action is safe to repeat: a toggle always sends its target state.
+- During a session the app polls `GET /api/state` every 3 seconds, with a single guarded timer. It redraws only when the version, the notice or the waiting-changes count changes.
+- The mic opens only on the short screen. It closes after 6 seconds, after 1 second of silence that follows speech, when the screen closes, or when the app goes to the background. A spoken count only moves the number; the tap confirms it.

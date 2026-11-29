@@ -1,0 +1,119 @@
+// The JSON contract between the server and the glasses app.
+// glasses/src/api-types.ts is a copy of this file; keep them identical.
+
+export type Phase = 'ready' | 'picking' | 'packing' | 'done'
+export type PickStatus = 'open' | 'picked' | 'short'
+export type OrderStatus = 'open' | 'packed' | 'short'
+export type NoteStatus = 'drafting' | 'ready' | 'approved' | 'skipped'
+
+export interface PickView {
+  id: number
+  sku: string
+  item: string
+  /** "?" when the SKU isn't in Stock; "" when Stock has no shelf for it. */
+  shelf: string
+  need: number
+  /** Units found on a short shelf; null until the pick is short. */
+  found: number | null
+  status: PickStatus
+  /** On hand in the Sheet when the session started; null for an unknown SKU. */
+  sheetOnHand: number | null
+  /** False when the SKU isn't in Stock. Such a pick changes no stock. */
+  known: boolean
+  /** Smart default for the short screen. */
+  shortDefault: number
+  /** Oldest order first. */
+  orders: { orderNo: string; qty: number; got: number }[]
+}
+
+export interface OrderLineView {
+  item: string
+  qty: number
+  /** Units picked for this line, before and during this session. */
+  picked: number
+  short: number
+}
+
+export interface OrderView {
+  id: number
+  orderNo: string
+  /** Customer first name, for the lens only. */
+  first: string
+  status: OrderStatus
+  /** True when any line got less than it needs. */
+  isShort: boolean
+  lines: OrderLineView[]
+  noteId: number | null
+}
+
+export interface NoteView {
+  id: number
+  orderId: number
+  orderNo: string
+  /** The note with the customer's first name filled in. Empty while drafting. */
+  message: string
+  status: NoteStatus
+  source: 'claude' | 'fallback' | null
+}
+
+export interface ReadyPreview {
+  orders: number
+  units: number
+  picks: number
+  oldest: { orderNo: string; label: string } | null
+}
+
+export interface Summary {
+  packed: number
+  short: number
+  unitsPicked: number
+  unitsNeeded: number
+  notesReady: number
+  reorder: string[]
+}
+
+export interface StateResponse {
+  /** Bumped on every change to the session. 0 when there is no session. */
+  version: number
+  phase: Phase
+  sessionId: number | null
+  shop: { name: string; sheetTitle: string }
+  counts: { picks: number; picksDone: number; picksOpen: number; orders: number; ordersHandled: number }
+  /** Only in the ready phase with no open session. */
+  preview: ReadyPreview | null
+  picks: PickView[]
+  orders: OrderView[]
+  notes: NoteView[]
+  summary: Summary | null
+  /** A failure the lens should show, already worded for it. */
+  notice: string | null
+  unsaved: { waiting: number; oldestAgeSec: number }
+}
+
+export interface ShortResult {
+  item: string
+  found: number
+  need: number
+  orders: { orderNo: string; got: number; qty: number }[]
+  drafting: string[]
+}
+
+export interface ApiError {
+  error: string
+  /** Lens wording for this failure, when there is one. */
+  message?: string
+}
+
+// Routes (all JSON; Authorization: Bearer <token> except pair/*, /setup, /health)
+// POST /api/pair/start                 -> { pairingId, code, expiresAt, setupUrl } | { token, sheetTitle }
+// GET  /api/pair/status?pairingId=     -> { status: 'waiting'|'paired'|'expired', token?, sheetTitle? }
+// GET  /api/state                      -> StateResponse
+// POST /api/session/start              -> StateResponse | 409 { error:'busy', message:'Someone else is picking from this Sheet' }
+// POST /api/picks/:id/toggle  {to?}     -> StateResponse | 409 for a short pick
+// POST /api/picks/:id/short   {found}   -> StateResponse & { result: ShortResult }
+// POST /api/voice/count?pickId=  (raw PCM s16le 16k mono) -> { transcript, understood, count }
+// POST /api/session/pack               -> StateResponse | 409 { error:'open_picks', open }
+// POST /api/orders/:id/packed          -> StateResponse
+// POST /api/notes/:id/approve          -> StateResponse
+// POST /api/notes/:id/skip             -> StateResponse
+// POST /api/session/finish             -> { summary: Summary, state: StateResponse }
