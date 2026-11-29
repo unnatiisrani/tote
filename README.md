@@ -29,10 +29,11 @@ Tote touches a shop's stock and orders and nothing else.
 - Every change Tote makes to the Sheet gets a Log row with the value before and after, so any change can be traced and put back by hand.
 - Tote writes only On hand in Stock and Status, Picked and Note in Orders, and otherwise only appends to its own tabs. It never deletes, sorts or moves rows, and it writes with `RAW` input so no cell text runs as a formula.
 - Voice never changes stock on its own. A spoken count only moves the number on the short screen, and the tap confirms it.
+- By default, speech is transcribed on the seller's own server with whisper.cpp. The audio of a spoken count never leaves that machine; only the transcript goes to Claude, and only when the rules in code can't read it.
 - The service account reaches only the Sheets a seller shares with it, with the Sheets scope alone and no Drive access. Removing it from the Sheet's sharing cuts Tote off at once.
 - Claude receives item names, quantities, order numbers, the shop name and the restock promise. Customer names and contacts go only to the seller's own Sheet, server and glasses, never to Claude or any other service.
 - The server keeps a session's data, including customer first names and contacts, for 7 days for undo and debugging, then deletes it. The Sheet stays the record.
-- Pairing codes expire after 10 minutes and work once. Device tokens are random 32-byte values, stored only as hashes. Only a paired device can start a session, and only one session runs per Sheet at a time.
+- Pairing codes expire after 10 minutes and work once. Only the glasses that asked for the code can collect the device token, with a random secret they hold. Device tokens are random 32-byte values, stored only as hashes. Only a paired device can start a session, and only one session runs per Sheet at a time.
 - Every key stays on the server. The glasses bundle holds only the server URL.
 - No payments: Tote never charges, refunds or orders anything.
 
@@ -48,11 +49,12 @@ G2 glasses ⇄ Even app (phone WebView) ── glasses/ (Vite + TS, Even Hub SDK
                                           ├─ SQLite: session, pairing, write queue (outbox)
                                           ├─ Google Sheets API (service account, Sheets scope only)
                                           ├─ Claude (note drafts, spoken-count fallback)
-                                          └─ Deepgram or OpenAI (speech to text)
+                                          └─ whisper.cpp on the same machine (speech to text;
+                                             Deepgram or OpenAI optional)
 ```
 
 - **`glasses/`** is the Even Hub app, started from the official `asr` template. Two text containers: a header and a body redrawn in place. It polls `GET /api/state` every 3 seconds during a session and redraws only when something changed. The mic opens only on the short screen.
-- **`server/`** is one Node process. It reads Stock, Orders and Setup in one `values.batchGet`, builds one pick per SKU sorted by shelf, and keeps the session in SQLite so the glasses get an answer at once. Every action writes a job to the `outbox` table in the same transaction as the state change. One worker per shop runs the jobs in order: it reads the rows, finds them by key (never by a remembered row number), writes every cell in one `values.batchUpdate`, and appends Log, Messages or Reorder rows. On a 429, a 5xx or a network error it retries with backoff (about 1, 2, 4, 8, 16, 32 s, then every 60 s) and never drops a job. A stock change applies to the value read when the job runs, so an edit the seller makes meanwhile is kept, and stock never goes below 0.
+- **`server/`** is one Node process. It reads Stock, Orders and Setup in one `values.batchGet`, builds one pick per SKU sorted by shelf, and keeps the session in SQLite so the glasses get an answer at once. Every action writes a job to the `outbox` table in the same transaction as the state change. One worker per shop runs the jobs in order. Each job is one read and one atomic write: it reads the rows, finds them by key (never by a remembered row number, and only among open order rows), and sends every cell change and appended Log, Messages or Reorder row in a single `spreadsheets.batchUpdate`, which Sheets applies all or nothing. The job's Log row carries a random **Op** id. If the reply to a write is lost and the job is retried, the retry finds its Op in the Log and stops, so a change is never applied twice. On a 429, a 5xx, a 403 or a network error it retries with backoff (about 1, 2, 4, 8, 16, 32 s, then every 60 s) and never drops a job. A stock change applies to the value read when the job runs, so an edit the seller makes meanwhile is kept; stock never goes below 0; and an undo gives back exactly what the pick took. Every glasses action carries an `Idempotency-Key`, so a request the glasses send twice acts once.
 - **`scripts/seed-sheet.ts`** fills an empty Sheet with Tote's tabs and the sample shop, using the same code as the setup page's sample option.
 
 ### The Google Sheet
@@ -62,7 +64,7 @@ G2 glasses ⇄ Even app (phone WebView) ── glasses/ (Vite + TS, Even Hub SDK
 | Stock | SKU, Item, Shelf, On hand, Reorder at | The seller. Tote changes only On hand |
 | Orders | Date, Order, Customer, Contact, SKU, Qty, Status, Picked, Note | The seller adds rows. Tote writes only Status, Picked and Note |
 | Messages | Time, Order, Customer, Contact, Message, Send link, Status | Tote appends rows; the seller sends |
-| Log | Time, Session, Event, SKU, Order, Change, Before, After, Detail | Tote appends only |
+| Log | Time, Session, Event, SKU, Order, Change, Before, After, Detail, Op | Tote appends only. Op is the write's receipt |
 | Reorder | Time, SKU, Item, On hand, Reorder at | Tote appends at Finish |
 | Setup | Key, Value: Shop name, Sign-off, Restock promise, Country code | The seller |
 
@@ -70,7 +72,7 @@ Tote finds columns by header name, ignoring case, so columns can be reordered. I
 
 ## Setup
 
-You need Node 20 or newer, a Google account, an Anthropic API key, and a Deepgram or OpenAI key.
+You need Node 20 or newer, a Google account and an Anthropic API key. For the spoken count, install whisper.cpp once with `./scripts/setup-whisper.sh` (Homebrew, about 150 MB for the model). No speech-to-text account is needed.
 
 ### 1. Google service account
 
@@ -91,8 +93,8 @@ Copy `.env.example` to `.env` in the repo root (the script above does this for y
 | --- | --- |
 | `GOOGLE_SERVICE_ACCOUNT_JSON` | The service account key, as one line of JSON |
 | `ANTHROPIC_API_KEY` | Claude calls |
-| `STT_PROVIDER` | `deepgram` or `openai` |
-| `DEEPGRAM_API_KEY` or `OPENAI_API_KEY` | Speech to text |
+| `STT_PROVIDER` | `local` (default: whisper.cpp on this machine), `deepgram` or `openai` |
+| `DEEPGRAM_API_KEY` or `OPENAI_API_KEY` | Only for those two providers |
 | `PUBLIC_BASE_URL` | The server's HTTPS origin. The glasses build gets it as `VITE_SERVER_URL`, and it goes in `glasses/app.json` under `network.whitelist` |
 | `SHEET_ID` | Optional single-sheet mode for the demo. Dev only |
 | `DATABASE_PATH` | Defaults to `./tote.db` (inside `server/`) |
@@ -155,7 +157,7 @@ cd server && npx tsx ../scripts/reset-demo-sheet.ts "<Sheet link>" --yes
 cd server && npm test
 ```
 
-The tests run the server logic against an in-memory Sheet: shelf sorting, header aliases, open rows, allocation, the smart default, stock deltas applied at write time, stock held at 0, retries that never drop a job, missing keys, a mid-session sort of Orders, the spoken-count rules, the note fallback, send links, RAW writes, pairing codes, and the one-session-per-Sheet rule.
+The tests run the server logic against an in-memory Sheet: shelf sorting, header aliases, open rows, allocation, the smart default, stock deltas applied at write time, stock held at 0, retries that never drop a job, a lost reply after a landed write (no double write), exact undo after a clamp or a restock, closed and duplicate order rows, missing keys, a mid-session sort of Orders, Log columns in the seller's order, the spoken-count rules, the note fallback and late drafts, send links, RAW writes, pairing codes and secrets, idempotent actions, setup repair, and the one-session-per-Sheet rule.
 
 ## Gestures
 
@@ -172,4 +174,5 @@ A tap within 1.5 seconds of a scroll is ignored, because the G2 sometimes report
 
 - One picker per Sheet at a time. A device that hasn't been seen for 10 minutes gives up its session, so a re-paired phone can take it over.
 - Reading whole tabs suits a Sheet of up to a few thousand rows.
-- If a batch write succeeds but its response is lost on the network, the retry could apply that one stock change twice. Each job records its progress, so a failure after the write (for example, while appending the Log row) never repeats the write.
+- Rows are found by key when each write runs, so sorting the Sheet between writes is safe. A sort in the second or so between a job's read and its write could still land that one job on the wrong rows. Closing that gap fully would mean tagging rows with Sheets developer metadata, which Tote doesn't do yet.
+- Built and tested in the Even Hub simulator; no physical G2 was available. Ring input and locked-phone behaviour are untested.

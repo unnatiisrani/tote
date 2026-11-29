@@ -9,7 +9,7 @@ import { Outbox } from './outbox.js'
 import { Pairing } from './pairing.js'
 import { GoogleSheetsApi, serviceAccountEmail, SheetError, type SheetsApi } from './sheet/api.js'
 import { MemorySheets } from './sheet/memory.js'
-import { transcribe } from './stt.js'
+import { transcribe, warmUpStt } from './stt.js'
 import { Tote } from './tote.js'
 
 // SHEETS_MEMORY=1 runs against an in-memory copy of the sample shop, for trying Tote without Google. Dev only.
@@ -50,6 +50,7 @@ if (memory) {
 purgeOld(db)
 setInterval(() => purgeOld(db), 3600 * 1000).unref()
 outbox.resumeAll()
+void warmUpStt()
 const resumed = tote.resumeDrafts()
 if (resumed) log.info('notes.resumed', { drafts: resumed })
 

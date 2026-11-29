@@ -1,5 +1,45 @@
+import { execFile } from 'node:child_process'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { env } from './env.js'
 import { log } from './log.js'
+
+const run = promisify(execFile)
+
+export const WHISPER_MODEL = process.env.WHISPER_MODEL || join(homedir(), '.cache/tote-whisper/ggml-base.en.bin')
+const WHISPER_BIN = process.env.WHISPER_BIN || 'whisper-cli'
+
+/** Local speech to text with whisper.cpp: free, and the audio never leaves this machine. */
+async function transcribeLocal(wav: Buffer): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'tote-stt-'))
+  const file = join(dir, 'count.wav')
+  try {
+    await writeFile(file, wav)
+    const { stdout } = await run(WHISPER_BIN, ['-m', WHISPER_MODEL, '-f', file, '-l', process.env.STT_LANGUAGE || 'en', '-nt', '-np'], { timeout: 10000 })
+    // whisper marks silence and noise as [BLANK_AUDIO], (wind), [Music] and so on.
+    return stdout.replace(/\[[^\]]*\]|\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim()
+  } catch (err) {
+    const e = err as { code?: string }
+    if (e.code === 'ENOENT') throw new SttUnavailable('whisper-cli is not installed (brew install whisper-cpp)')
+    throw err
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+/** Runs whisper once at startup so the first spoken count doesn't pay the cold start. */
+export async function warmUpStt(): Promise<void> {
+  if (env.sttProvider !== 'local') return
+  const started = Date.now()
+  try {
+    await transcribeLocal(pcmToWav(new Uint8Array(16000)))
+    log.info('stt.warm', { provider: 'local', ms: Date.now() - started })
+  } catch (err) {
+    log.warn('stt.warm', { provider: 'local', error: String(err) })
+  }
+}
 
 /** Wraps s16le 16 kHz mono PCM in a 44-byte WAV header, so either provider accepts it. */
 export function pcmToWav(pcm: Uint8Array, sampleRate = 16000): Buffer {
@@ -23,10 +63,15 @@ export function pcmToWav(pcm: Uint8Array, sampleRate = 16000): Buffer {
 
 export class SttUnavailable extends Error {}
 
-/** Speech to text through Deepgram nova-3 or OpenAI, picked by STT_PROVIDER. */
+/** Speech to text through local whisper.cpp, Deepgram nova-3 or OpenAI, picked by STT_PROVIDER. */
 export async function transcribe(pcm: Uint8Array): Promise<string> {
   const wav = pcmToWav(pcm)
   const started = Date.now()
+  if (env.sttProvider === 'local') {
+    const text = await transcribeLocal(wav)
+    log.info('stt', { provider: 'local', ms: Date.now() - started })
+    return text
+  }
   if (env.sttProvider === 'openai') {
     if (!env.openaiApiKey) throw new SttUnavailable('OPENAI_API_KEY is not set')
     const form = new FormData()

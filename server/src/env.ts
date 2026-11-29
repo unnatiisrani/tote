@@ -14,7 +14,7 @@ export const env = {
   databasePath: process.env.DATABASE_PATH || './tote.db',
   googleServiceAccountJson: process.env.GOOGLE_SERVICE_ACCOUNT_JSON || '',
   anthropicApiKey: process.env.ANTHROPIC_API_KEY || '',
-  sttProvider: (process.env.STT_PROVIDER || 'deepgram').toLowerCase(),
+  sttProvider: (process.env.STT_PROVIDER || 'local').toLowerCase(),
   deepgramApiKey: process.env.DEEPGRAM_API_KEY || '',
   openaiApiKey: process.env.OPENAI_API_KEY || '',
 }
