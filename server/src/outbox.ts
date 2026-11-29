@@ -225,23 +225,35 @@ export function planWrites(job: Job, view: SheetView, sessionLabel: string, ref:
         const done = r?.result?.picked[pk]
         if (done && done.length && typeof done[0] === 'object') {
           // Find each row the pick changed by what the row says and the Picked the pick left
-          // there, wherever a sort has moved it. Stop if it can't be found: the seller edited it.
+          // there, wherever a sort has moved it. Stop if it can't be found (the seller edited it),
+          // and stop if it can't be told apart from another row: undo nothing rather than guess.
           incs = matches.map(() => 0)
-          const used = new Set<number>()
+          const groups = new Map<string, RowChange[]>()
           for (const d of done as RowChange[]) {
-            const i = matches.findIndex((m, j) => !used.has(j) && rowPrint(m) === d.fp && m.picked === d.after)
-            if (i < 0) throw new KeyMissing(`Sheet changed: ${op.orderNo} Picked edited`)
-            used.add(i)
-            incs[i] = d.before - d.after
+            const k = `${d.fp}\u0000${d.after}`
+            groups.set(k, [...(groups.get(k) ?? []), d])
           }
-        } else if (done && done.length) {
-          const added = done as number[] // saved by the previous version: units per row, in row order
-          incs = matches.map((m, i) => -Math.min(m.picked, added[i] ?? 0))
-        } else if (done) {
+          for (const group of groups.values()) {
+            const { fp, after } = group[0]
+            const rows = matches.flatMap((m, j) => (rowPrint(m) === fp && m.picked === after ? [j] : []))
+            if (rows.length < group.length) throw new KeyMissing(`Sheet changed: ${op.orderNo} Picked edited`)
+            // More rows fit than the pick changed, or they need different values back. Going by
+            // row order is only safe when those rows match in every cell, Note and Status too:
+            // then which one gets which can't matter.
+            const same = new Set(rows.map(j => matches[j].full)).size === 1
+            if (!same && (rows.length > group.length || new Set(group.map(d => d.before)).size > 1)) {
+              throw new KeyMissing(`Sheet changed: ${op.orderNo} duplicate rows`)
+            }
+            group.forEach((d, i) => { incs![rows[i]] = d.before - d.after })
+          }
+        } else if (done && !done.length) {
           incs = matches.map(() => 0) // the pick changed no row here
-        } else if (r && r.status !== 'failed') {
-          const added = r.job.orders?.find(o => pickedKey(o.orderNo, o.sku) === pk)?.add ?? 0
-          incs = spread(matches, -added)
+        } else if (r && r.status !== 'failed' && (!done || done.length)) {
+          // No row-by-row record (an older version, or a write recovered from its Log receipt):
+          // that's only safe to undo when one row matches.
+          if (matches.length > 1) throw new KeyMissing(`Sheet changed: ${op.orderNo} duplicate rows`)
+          const added = done ? (done as number[])[0] ?? 0 : r.job.orders?.find(o => pickedKey(o.orderNo, o.sku) === pk)?.add ?? 0
+          incs = [-Math.min(matches[0].picked, added)]
         } else incs = matches.map(() => 0)
       } else if (op.setPicked !== undefined) {
         const target = op.setPicked === '' ? 0 : Math.max(0, Math.round(Number(op.setPicked) || 0))
@@ -435,7 +447,7 @@ export class Outbox {
   /** Runs the shop's oldest waiting job once. Exposed for tests. */
   async runOnce(shopId: number): Promise<'done' | 'failed' | 'retry' | 'empty'> {
     const row = this.db.prepare(
-      `SELECT o.id, o.job, o.tries, o.session_id, o.fence, o.attempts, o.plans, s.sheet_id FROM outbox o JOIN shops s ON s.id = o.shop_id
+      `SELECT o.id, o.shop_id, o.job, o.tries, o.session_id, o.fence, o.attempts, o.plans, s.sheet_id FROM outbox o JOIN shops s ON s.id = o.shop_id
        WHERE o.shop_id = ? AND o.status = 'waiting' ORDER BY o.id LIMIT 1`,
     ).get(shopId) as QueueRow | undefined
     if (!row) return 'empty'
@@ -444,11 +456,21 @@ export class Outbox {
     const fields = { shop: shopId, session: row.session_id, job: row.id, op: job.op, kind: job.kind }
     try {
       const result = await this.execute(row, job)
-      this.db.prepare(`UPDATE outbox SET status = 'done', result = ?, last_error = NULL, settled_at = ? WHERE id = ?`).run(JSON.stringify(result), this.now(), row.id)
+      const settle = this.db.prepare(`UPDATE outbox SET status = 'done', result = ?, last_error = NULL, settled_at = ? WHERE id = ?`)
+      try {
+        // The job's result and what it changes in the session (Finish: the confirmed Reorder
+        // list) are saved together, so a stop between them can't leave the two disagreeing.
+        this.db.transaction(() => {
+          settle.run(JSON.stringify(result), this.now(), row.id)
+          this.onDone(job, result)
+        })()
+      } catch (err) {
+        log.error('job.onDone', { ...fields, error: String(err) })
+        settle.run(JSON.stringify(result), this.now(), row.id)
+      }
       const n = this.notices.get(shopId)
       if (n && !n.text.startsWith('Sheet changed')) this.notices.delete(shopId)
       log.info('job.done', { ...fields, tries: row.tries + 1, recovered: !!result.recovered, ms: this.now() - started })
-      try { this.onDone(job, result) } catch (err) { log.error('job.onDone', { ...fields, error: String(err) }) }
       this.onChange(shopId)
       return 'done'
     } catch (err) {
@@ -476,10 +498,19 @@ export class Outbox {
    * if an earlier try already landed (its reply lost, or still on its way), Sheets refuses this
    * one whole, and the fence's value names the try whose planned changes the Sheet got.
    */
-  private async execute(row: QueueRow, job: Job): Promise<JobResult> {
+  private async execute(row: QueueRow, queued: Job): Promise<JobResult> {
     const api = this.sheets()
-    // Every job queued by this version has a fence. One without came from the previous version,
-    // whose write may have landed with the reply lost, so look for its receipt in the Log first.
+    let job = queued
+    // A try before this one may have landed with its reply lost. Then its fence is in the Sheet
+    // and its saved plan is the result. Look first: planning again against the Sheet it already
+    // changed would fail on rows that moved on (say, an order it marked Packed).
+    if (row.fence !== null && row.attempts > 0) {
+      const landed = await this.landedPlan(api, row, job)
+      if (landed) return landed
+    }
+    // Every job queued by this version has a fence. One without came from a previous version:
+    // the first waiting job of its shop, whose write may have landed with the reply lost, so
+    // look for its receipt in the Log first (adoptLegacyJobs gave the others fences).
     const triedUnfenced = row.fence === null
     const needStock = !!(job.stock?.length || job.reorder?.length)
     const needOrders = !!job.orders?.length
@@ -495,6 +526,12 @@ export class Outbox {
     if (triedUnfenced) {
       const receipt = findReceipt(job, logGrid)
       if (receipt) return receipt
+      // Without an Op column the old write left no receipt, so the Log can't tell whether it
+      // landed. Hold it for the seller to check instead of risking it twice.
+      if (mapHeaders(logGrid[0] ?? [], HEADERS.log)['Op'] === undefined) {
+        job = this.holdForCheck(row, job)
+        row = { ...row, ...(this.db.prepare(`SELECT fence, attempts, plans FROM outbox WHERE id = ?`).get(row.id) as Pick<QueueRow, 'fence' | 'attempts' | 'plans'>) }
+      }
     }
     const view: SheetView = {
       logHeader: logGrid[0] ?? [],
@@ -503,7 +540,18 @@ export class Outbox {
       stock: needStock ? grids.shift() ?? [] : null,
       orders: needOrders ? grids.shift() ?? [] : null,
     }
-    const { commit, result } = planWrites(job, view, job.sessionId ? `S${job.sessionId}` : '', op => this.ref(op))
+    let planned
+    try {
+      planned = planWrites(job, view, job.sessionId ? `S${job.sessionId}` : '', op => this.ref(op))
+    } catch (err) {
+      // A row check failed. If an earlier try landed meanwhile, that's why: take its plan.
+      if (err instanceof KeyMissing && row.fence !== null && row.attempts > 0) {
+        const landed = await this.landedPlan(api, row, job)
+        if (landed) return landed
+      }
+      throw err
+    }
+    const { commit, result } = planned
     // Save this try's plan before sending it, so whichever try lands, its changes are known.
     const fence = row.fence ?? newFence()
     const attempt = row.attempts + 1
@@ -514,17 +562,40 @@ export class Outbox {
       return result
     } catch (err) {
       if (!isFenceTaken(err, fence)) throw err
-      const value = await api.fenceValue(row.sheet_id, fence)
-      if (value !== null && value.startsWith(`${job.op}:`)) {
-        const landed = plans[value.slice(job.op.length + 1)]
-        log.info('job.landed_earlier', { job: row.id, op: job.op, fence: value })
-        return { ...(landed ?? { stock: {}, picked: {}, reorder: [] }), recovered: true }
-      }
+      const landed = await this.landedPlan(api, { ...row, fence, plans: JSON.stringify(plans) }, job)
+      if (landed) return landed
       // Another job's fence has this id (a random clash), or it went away: nothing of this
       // job was written. Take a new id and try again.
       this.db.prepare(`UPDATE outbox SET fence = ? WHERE id = ?`).run(newFence(), row.id)
       throw new SheetError(`fence ${fence} belongs to another write`, null, true)
     }
+  }
+
+  /** The saved plan of this job's try that landed, if its fence is in the Sheet. */
+  private async landedPlan(api: SheetsApi, row: QueueRow, job: Job): Promise<JobResult | null> {
+    if (row.fence === null) return null
+    const value = await api.fenceValue(row.sheet_id, row.fence)
+    if (value === null || !value.startsWith(`${job.op}:`)) return null
+    const plans = row.plans ? JSON.parse(row.plans) as Record<string, JobResult> : {}
+    log.info('job.landed_earlier', { job: row.id, op: job.op, fence: value })
+    return { ...(plans[value.slice(job.op.length + 1)] ?? { stock: {}, picked: {}, reorder: [] }), recovered: true }
+  }
+
+  /**
+   * Replaces a job whose outcome can't be known with a Log row asking the seller to check it,
+   * and shows a notice. It keeps its place in the queue, and nothing of it is written again.
+   */
+  private holdForCheck(row: QueueRow, job: Job): Job {
+    const what = describeJob(job)
+    const check: Job = {
+      v: JOB_VERSION, op: newOp(), sessionId: job.sessionId, kind: 'check', time: nowText(new Date(this.now())),
+      log: [{ event: 'check', sku: '', order: '', change: '', detail: `Not written: an older Tote may or may not have applied "${what}". Check it by hand.` }],
+    }
+    this.db.prepare(`UPDATE outbox SET op = ?, job = ?, fence = ?, attempts = 0, plans = NULL, last_error = ? WHERE id = ?`)
+      .run(check.op, JSON.stringify(check), newFence(), `held: ${what}`.slice(0, 500), row.id)
+    this.setNotice(row.shop_id, 'Sheet changed: check the Log', 30 * 60000)
+    log.warn('job.held', { job: row.id, shop: row.shop_id, what })
+    return check
   }
 
   /**
@@ -553,36 +624,48 @@ export class Outbox {
   }
 
   /**
-   * Jobs saved by the version before receipts have no op and an older format. Each is
-   * rewritten in place, so it keeps its turn in the queue:
-   * - never tried: it runs as it was meant to, in the current format;
-   * - its cell changes landed: that progress stays, and only the rows it hadn't appended go out;
-   * - tried without landing its cells: it may or may not have changed the Sheet (a lost reply
-   *   leaves no trace), so it never runs. A Log row names it for the seller to check by hand.
+   * Brings jobs queued by an older version into this one, in place, so each keeps its turn.
+   * Older versions ran a shop's jobs one at a time, oldest first, and a job left the queue only
+   * once done or failed. So of the jobs still waiting, only each shop's first can have been sent
+   * (its reply lost, or the server stopped before it saved that it had). Every later one provably
+   * wasn't, and runs as it was meant to. The first one never runs on a guess:
+   * - from the version with receipts but no fences: it keeps no fence, and execute() looks for its
+   *   receipt in the Log, runs it only if the Log's Op column shows it never landed, and holds it
+   *   for a check if there is no Op column to tell;
+   * - from the version before receipts: changes it saved as landed stay, and rows for the tabs
+   *   after the one it was on go out. Anything it may or may not have written (its cell changes
+   *   before that was saved, or the tab it was appending to) is held: a Log row names it for the
+   *   seller to check by hand, and the lens shows a notice. A missing checkpoint proves nothing.
    */
   adoptLegacyJobs(): number {
+    const firsts = new Set((this.db.prepare(`SELECT MIN(id) id FROM outbox WHERE status = 'waiting' GROUP BY shop_id`).all() as { id: number }[]).map(r => r.id))
+    const unfenced = this.db.prepare(`SELECT id FROM outbox WHERE status = 'waiting' AND op IS NOT NULL AND fence IS NULL ORDER BY id`).all() as { id: number }[]
+    for (const r of unfenced) {
+      if (!firsts.has(r.id)) this.db.prepare(`UPDATE outbox SET fence = ?, attempts = 0, plans = NULL WHERE id = ?`).run(newFence(), r.id)
+    }
     const rows = this.db.prepare(`SELECT id, shop_id, session_id, tries, job FROM outbox WHERE status = 'waiting' AND op IS NULL ORDER BY id`).all() as
       { id: number; shop_id: number; session_id: number | null; tries: number; job: string }[]
     for (const r of rows) {
       let old: LegacyJob | null = null
       try { old = JSON.parse(r.job) as LegacyJob } catch { /* unreadable: checked by hand */ }
       const what = describeLegacy(old ?? {})
-      const how: LegacyPlan = !old ? 'check' : old.progress?.updated ? 'carry' : r.tries === 0 ? 'run' : 'check'
+      const how: LegacyPlan = !old ? 'check' : old.progress?.updated ? 'carry' : firsts.has(r.id) ? 'check' : 'run'
       const op = newOp()
       const job: Job = { ...legacyJob(old, how, r.session_id, nowText(new Date(this.now())), what), v: JOB_VERSION, op }
+      const held = job.log.some(e => e.event === 'check')
       this.db.prepare(`UPDATE outbox SET op = ?, job = ?, fence = ?, attempts = 0, plans = NULL, tries = 0, next_try_at = ?, last_error = ? WHERE id = ?`)
-        .run(op, JSON.stringify(job), newFence(), this.now(), `from an older version (${how}): ${what}`.slice(0, 500), r.id)
-      if (how === 'check') this.setNotice(r.shop_id, 'Sheet changed: check the Log', 30 * 60000)
-      log.warn('job.legacy', { job: r.id, shop: r.shop_id, what, how })
+        .run(op, JSON.stringify(job), newFence(), this.now(), `from an older version (${how}${held ? ', held' : ''}): ${what}`.slice(0, 500), r.id)
+      if (held) this.setNotice(r.shop_id, 'Sheet changed: check the Log', 30 * 60000)
+      log.warn('job.legacy', { job: r.id, shop: r.shop_id, what, how, held })
     }
-    return rows.length
+    return rows.length + unfenced.length
   }
 }
 
 /** How long a settled job's fence stays, so a late copy of its write is still refused. */
 export const FENCE_KEEP_MS = 15 * 60 * 1000
 
-interface QueueRow { id: number; job: string; tries: number; session_id: number | null; fence: number | null; attempts: number; plans: string | null; sheet_id: string }
+interface QueueRow { id: number; shop_id: number; job: string; tries: number; session_id: number | null; fence: number | null; attempts: number; plans: string | null; sheet_id: string }
 
 /** A job as the version before receipts saved it. */
 interface LegacyJob {
@@ -619,20 +702,35 @@ function legacyJob(old: LegacyJob | null, how: LegacyPlan, sessionId: number | n
     }
   }
   if (old && how === 'carry') {
-    // The old version wrote the cells first and then appended Log, Messages and Reorder rows one tab at a time.
+    // Its cell changes landed. It then appended Log, Messages and Reorder rows one tab at a
+    // time, saving after each. The first tab not saved as done may have landed anyway: hold it.
+    // The ones after it were never sent.
     const p = old.progress ?? {}
     const done = new Set(p.appended ?? [])
-    const rows: NonNullable<Job['rows']> = [
-      ...(done.has(TABS.log) ? [] : (p.logRows ?? []).map(row => ({ tab: 'log' as const, values: keyed(HEADERS.log, row) }))),
-      ...(done.has(TABS.messages) ? [] : (old.messages ?? []).map(row => ({ tab: 'messages' as const, values: keyed(HEADERS.messages, row) }))),
-      ...(done.has(TABS.reorder) ? [] : (p.reorderRows ?? []).map(row => ({ tab: 'reorder' as const, values: keyed(HEADERS.reorder, row) }))),
-    ]
-    return { sessionId, kind: 'carry', time: old.log?.[0]?.time ?? now, rows, log: [] }
+    const tabs = [
+      { name: TABS.log, tab: 'log' as const, canonical: HEADERS.log, rows: p.logRows ?? [] },
+      { name: TABS.messages, tab: 'messages' as const, canonical: HEADERS.messages, rows: old.messages ?? [] },
+      { name: TABS.reorder, tab: 'reorder' as const, canonical: HEADERS.reorder, rows: p.reorderRows ?? [] },
+    ].filter(t => t.rows.length && !done.has(t.name))
+    const [unsure, ...unsent] = tabs
+    return {
+      sessionId, kind: 'carry', time: old.log?.[0]?.time ?? now,
+      rows: unsent.flatMap(t => t.rows.map(row => ({ tab: t.tab, values: keyed(t.canonical, row) }))),
+      log: unsure ? [{ event: 'check', sku: '', order: '', change: '', detail: `Not written: an older Tote may or may not have added the ${unsure.name} rows for "${what}". Check it by hand.` }] : [],
+    }
   }
   return {
     sessionId, kind: 'check', time: now,
     log: [{ event: 'check', sku: '', order: '', change: '', detail: `Not written: an older Tote may or may not have applied "${what}". Check it by hand.` }],
   }
+}
+
+function describeJob(job: Job): string {
+  const e = job.log[0]
+  if (e) return [e.event, e.sku, e.change, e.order].filter(Boolean).join(' ')
+  const m = job.messages?.[0]
+  if (m) return `${job.kind} ${m['Order'] ?? ''}`.trim()
+  return job.kind || 'a change'
 }
 
 function describeLegacy(job: LegacyJob): string {

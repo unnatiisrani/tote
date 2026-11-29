@@ -55,6 +55,7 @@ async function drain(w: World) {
   }
 }
 
+const sessionOf = (w: World) => w.tote.state(w.device).sessionId!
 const pickBySku = (w: World, sku: string) => w.tote.state(w.device).picks.find(p => p.sku === sku)!
 const onHand = (w: World, sku: string) => w.sheets.cell(TABS.stock, 'SKU', sku, 'On hand')
 
@@ -121,10 +122,10 @@ describe('a packing session against the Sheet', () => {
     expect(() => w.tote.togglePick(w.device, mug.id)).toThrow(ToteError)
 
     // Start packing refuses while a pick is open.
-    expect(() => w.tote.startPacking(w.device)).toThrow(/open/)
+    expect(() => w.tote.startPacking(w.device, sessionOf(w))).toThrow(/open/)
     for (const p of w.tote.state(w.device).picks.filter(p => p.status === 'open')) w.tote.togglePick(w.device, p.id, 'picked')
     await drain(w)
-    s = w.tote.startPacking(w.device)
+    s = w.tote.startPacking(w.device, sessionOf(w))
     expect(s.phase).toBe('packing')
     expect(s.orders[0].orderNo).toBe('#1041')
     const o1043 = s.orders.find(o => o.orderNo === '#1043')!
@@ -153,7 +154,7 @@ describe('a packing session against the Sheet', () => {
     expect(msg[6]).toBe('Approved')
 
     // Finish: summary on the lens, Reorder gets Blue mug and Jute tote bag.
-    const fin = await w.tote.finish(w.device)
+    const fin = await w.tote.finish(w.device, sessionOf(w))
     expect(fin.summary).toEqual({ packed: 5, short: 1, unitsPicked: 16, unitsNeeded: 17, notesReady: 1, reorder: ['Blue mug', 'Jute tote bag'] })
     await drain(w)
     expect(w.sheets.rows(TABS.reorder).map(r => [r[1], r[3]])).toEqual([['BAG-JUT', 1], ['MUG-BLU', 0]])
@@ -338,9 +339,9 @@ describe('a packing session against the Sheet', () => {
     // The seller restocks the totes before Finish.
     const g = v.sheets.tab(TABS.stock)
     g[g.findIndex(r => r[0] === 'BAG-JUT')][v.sheets.col(TABS.stock, 'On hand')] = 15
-    v.tote.startPacking(v.device)
+    v.tote.startPacking(v.device, sessionOf(v))
     for (const o of v.tote.state(v.device).orders) v.tote.orderPacked(v.device, o.id)
-    const fin = await v.tote.finish(v.device)
+    const fin = await v.tote.finish(v.device, sessionOf(v))
     expect(fin.summary.reorder).toEqual(['Blue mug'])
     expect(v.sheets.rows(TABS.reorder).map(r => r[1])).toEqual(['MUG-BLU'])
   })
@@ -508,6 +509,84 @@ describe('Sheet writes land exactly once, on the right rows', () => {
     expect(whiteByDate()).toEqual({ '2026-11-29': 2, '2026-11-27': 1 })
   })
 
+  it('takes the saved plan of an undo whose reply was lost, instead of calling the row edited', async () => {
+    await w.tote.startSession(w.device)
+    const jute = pickBySku(w, 'BAG-JUT')
+    w.tote.togglePick(w.device, jute.id)
+    await drain(w)
+    w.tote.togglePick(w.device, jute.id) // undo
+    w.sheets.loseReplies = 1
+    expect(await w.outbox.runOnce(1)).toBe('retry') // the undo landed; its reply was lost
+    expect(onHand(w, 'BAG-JUT')).toBe(4)
+    expect(await w.outbox.runOnce(1)).toBe('done')
+    expect(w.outbox.jobState(lastJob().id)).toMatchObject({ status: 'done', result: { recovered: true, stock: { 'bag-jut': { before: 1, after: 4 } } } })
+    expect(w.outbox.notice(1)).toBeNull()
+    expect(onHand(w, 'BAG-JUT')).toBe(4)
+    expect(w.sheets.orderCell('#1044', 'BAG-JUT', 'Picked')).toBe('')
+    expect(w.sheets.rows(TABS.log).filter(r => r[2] === 'unpick')).toHaveLength(1)
+  })
+
+  it('takes the saved plan of a pack whose reply was lost, instead of calling the order missing', async () => {
+    await w.tote.startSession(w.device)
+    for (const p of w.tote.state(w.device).picks) w.tote.togglePick(w.device, p.id, 'picked')
+    await drain(w)
+    const s = w.tote.startPacking(w.device, sessionOf(w))
+    expect(s.orders[0].orderNo).toBe('#1041')
+    w.tote.orderPacked(w.device, s.orders[0].id)
+    w.sheets.loseReplies = 1
+    expect(await w.outbox.runOnce(1)).toBe('retry') // the pack landed; its reply was lost
+    expect(w.sheets.orderCell('#1041', 'MUG-BLU', 'Status')).toBe('Packed')
+    expect(await w.outbox.runOnce(1)).toBe('done')
+    expect(w.outbox.jobState(lastJob().id)).toMatchObject({ status: 'done', result: { recovered: true } })
+    expect(w.outbox.notice(1)).toBeNull()
+    expect(w.sheets.rows(TABS.log).filter(r => r[2] === 'packed')).toHaveLength(1)
+  })
+
+  it('stops an undo, writing nothing, when duplicate rows differ only in what Tote writes', async () => {
+    // Two #1045 White mug lines, the same but for their Notes, one with 1 picked already.
+    const g = w.sheets.tab(TABS.orders)
+    const o = w.sheets.col(TABS.orders, 'Order'), sk = w.sheets.col(TABS.orders, 'SKU'), pk = w.sheets.col(TABS.orders, 'Picked'), n = w.sheets.col(TABS.orders, 'Note')
+    const line = g.find(r => r[o] === '#1045' && r[sk] === 'MUG-WHT')!
+    line[n] = 'Gift wrap'
+    const twin = [...line]
+    twin[pk] = 1
+    twin[n] = 'Ship to office'
+    g.push(twin)
+    await w.tote.startSession(w.device)
+    const white = pickBySku(w, 'MUG-WHT')
+    w.tote.togglePick(w.device, white.id)
+    await drain(w)
+    const byNote = () => Object.fromEntries(w.sheets.rows(TABS.orders).filter(r => r[o] === '#1045' && r[sk] === 'MUG-WHT').map(r => [String(r[n]), r[pk]]))
+    expect(byNote()).toEqual({ 'Gift wrap': 2, 'Ship to office': 2 })
+    const [header, ...rows] = w.sheets.tab(TABS.orders)
+    w.sheets.tabs.set(TABS.orders, [header, ...rows.reverse()]) // the seller sorts
+    w.tote.togglePick(w.device, white.id) // undo
+    expect(await w.outbox.runOnce(1)).toBe('failed')
+    expect(w.outbox.notice(1)).toBe('Sheet changed: #1045 duplicate rows')
+    expect(byNote()).toEqual({ 'Gift wrap': 2, 'Ship to office': 2 }) // no line got the other's unit
+    expect(onHand(w, 'MUG-WHT')).toBe(9)
+  })
+
+  it('shows the Reorder list the Sheet got at Finish, even if saving it to the session never happened', async () => {
+    await w.tote.startSession(w.device)
+    for (const p of w.tote.state(w.device).picks) {
+      if (p.sku === 'MUG-BLU') w.tote.shortPick(w.device, p.id, 2)
+      else w.tote.togglePick(w.device, p.id, 'picked')
+    }
+    await Promise.all([...w.tote.drafts])
+    await drain(w)
+    const g = w.sheets.tab(TABS.stock)
+    g[g.findIndex(r => r[0] === 'BAG-JUT')][w.sheets.col(TABS.stock, 'On hand')] = 15 // restocked before Finish
+    w.tote.startPacking(w.device, sessionOf(w))
+    for (const o of w.tote.state(w.device).orders) w.tote.orderPacked(w.device, o.id)
+    const fin = await w.tote.finish(w.device, sessionOf(w))
+    expect(fin.summary.reorder).toEqual(['Blue mug', 'Jute tote bag']) // the estimate, before the write
+    w.outbox.onDone = () => { throw new Error('stopped before saving the summary') }
+    await drain(w)
+    expect(w.sheets.rows(TABS.reorder).map(r => r[1])).toEqual(['MUG-BLU'])
+    expect(w.tote.state(w.device).lastSummary!.reorder).toEqual(['Blue mug'])
+  })
+
   it('puts back a missing Op header in the same write, and moves stock once', async () => {
     const log = w.sheets.tab(TABS.log)
     log[0] = log[0].slice(0, 9) // the seller deleted the Op column
@@ -547,29 +626,64 @@ describe('upgrading from an older database', () => {
   const queueOld = (job: object, tries = 0) =>
     w.db.prepare(`INSERT INTO outbox (shop_id, session_id, job, status, tries, next_try_at, created_at) VALUES (1, 1, ?, 'waiting', ?, 0, 0)`).run(JSON.stringify(job), tries)
 
-  it('runs a job the older version never tried, as it was meant', async () => {
+  const oldWhite = {
+    sessionId: 1, kind: 'pick',
+    stock: [{ sku: 'MUG-WHT', delta: -1 }],
+    orders: [{ orderNo: '#1045', sku: 'MUG-WHT', picked: 1 }],
+    log: [{ time: '2026-11-29 18:00:05', event: 'pick', sku: 'MUG-WHT', order: '#1045 x1', change: '-1', detail: 'White mug', stockSku: 'MUG-WHT' }],
+  }
+  const juteLog = ['2026-11-29 18:00:00', 'S1', 'pick', 'BAG-JUT', '#1044 x2, #1046 x1', '-3', 4, 1, 'Jute tote bag']
+  const setOnHand = (sku: string, n: number) => {
+    const g = w.sheets.tab(TABS.stock)
+    g[g.findIndex(r => r[0] === sku)][w.sheets.col(TABS.stock, 'On hand')] = n
+  }
+
+  it('holds the first job even when the older version never marked it tried, and runs the ones behind it', async () => {
+    // The older version may have sent the first job and stopped before saving anything.
     queueOld(oldPick)
-    expect(w.outbox.adoptLegacyJobs()).toBe(1)
+    queueOld(oldWhite)
+    expect(w.outbox.adoptLegacyJobs()).toBe(2)
     await drain(w)
-    expect(onHand(w, 'BAG-JUT')).toBe(1)
-    expect(w.sheets.orderCell('#1044', 'BAG-JUT', 'Picked')).toBe(2)
-    expect(w.sheets.orderCell('#1046', 'BAG-JUT', 'Picked')).toBe(1)
-    const row = w.sheets.rows(TABS.log).at(-1)!
-    expect(row.slice(0, 8)).toEqual(['2026-11-29 18:00:00', 'S1', 'pick', 'BAG-JUT', '#1044 x2, #1046 x1', '-3', 4, 1])
+    expect(onHand(w, 'BAG-JUT')).toBe(4)
+    expect(w.sheets.orderCell('#1044', 'BAG-JUT', 'Picked')).toBe('')
+    expect(onHand(w, 'MUG-WHT')).toBe(11)
+    expect(w.sheets.orderCell('#1045', 'MUG-WHT', 'Picked')).toBe(1)
+    const logs = w.sheets.rows(TABS.log)
+    expect(logs.map(r => r[2])).toEqual(['check', 'pick'])
+    expect(String(logs[0][8])).toContain('pick BAG-JUT -3 #1044 x2, #1046 x1')
+    expect(logs[1].slice(0, 8)).toEqual(['2026-11-29 18:00:05', 'S1', 'pick', 'MUG-WHT', '#1045 x1', '-1', 12, 11])
+    expect(w.outbox.notice(1)).toBe('Sheet changed: check the Log')
   })
 
-  it('keeps the progress of a job the older version left half done', async () => {
-    // Its cell changes landed; its Log row did not.
-    const g = w.sheets.tab(TABS.stock)
-    g[g.findIndex(r => r[0] === 'BAG-JUT')][w.sheets.col(TABS.stock, 'On hand')] = 1
-    queueOld({ ...oldPick, progress: { updated: true, logRows: [['2026-11-29 18:00:00', 'S1', 'pick', 'BAG-JUT', '#1044 x2, #1046 x1', '-3', 4, 1, 'Jute tote bag']], reorderRows: [], appended: [] } }, 1)
+  it('never writes twice the Log rows of a half-done job whose append may have landed', async () => {
+    // Its cell changes landed and were saved; its Log append landed too, but the server stopped before saving that.
+    setOnHand('BAG-JUT', 1)
+    w.sheets.tab(TABS.log).push([...juteLog, ''])
+    queueOld({ ...oldPick, progress: { updated: true, logRows: [juteLog], reorderRows: [], appended: [] } }, 1)
     w.outbox.adoptLegacyJobs()
     await drain(w)
     expect(onHand(w, 'BAG-JUT')).toBe(1)
     expect(w.sheets.orderCell('#1044', 'BAG-JUT', 'Picked')).toBe('')
     const logs = w.sheets.rows(TABS.log)
-    expect(logs).toHaveLength(1)
-    expect(logs[0].slice(2, 8)).toEqual(['pick', 'BAG-JUT', '#1044 x2, #1046 x1', '-3', 4, 1])
+    expect(logs.map(r => r[2])).toEqual(['pick', 'check'])
+    expect(String(logs[1][8])).toContain('Log rows for "pick BAG-JUT -3 #1044 x2, #1046 x1"')
+    expect(w.outbox.notice(1)).toBe('Sheet changed: check the Log')
+  })
+
+  it('keeps the progress of a job the older version left half done, and sends the tabs it never reached', async () => {
+    setOnHand('BAG-JUT', 1)
+    w.sheets.tab(TABS.log).push([...juteLog, ''])
+    const message = ['2026-11-29 18:00:00', '#1044', 'Kabir Shah', '+91 00000 00004', 'Hi Kabir', 'https://wa.me/910000000004', 'Approved']
+    const reorder = ['2026-11-29 18:00:00', 'BAG-JUT', 'Jute tote bag', 1, 2]
+    // Log appended and saved; it stopped while appending Messages, before Reorder.
+    queueOld({ ...oldPick, messages: [message], progress: { updated: true, logRows: [juteLog], reorderRows: [reorder], appended: [TABS.log] } }, 1)
+    w.outbox.adoptLegacyJobs()
+    await drain(w)
+    expect(onHand(w, 'BAG-JUT')).toBe(1)
+    expect(w.sheets.rows(TABS.log).map(r => r[2])).toEqual(['pick', 'check'])
+    expect(String(w.sheets.rows(TABS.log)[1][8])).toContain('Messages rows')
+    expect(w.sheets.rows(TABS.messages)).toHaveLength(0)
+    expect(w.sheets.rows(TABS.reorder)).toEqual([reorder])
   })
 
   it('never runs a job the older version tried, which may have landed, and asks for a check', async () => {
@@ -584,12 +698,58 @@ describe('upgrading from an older database', () => {
     expect(w.outbox.notice(1)).toBe('Sheet changed: check the Log')
   })
 
-  it('keeps the queue order: an adopted job runs before newer ones', async () => {
+  it('keeps the queue order: adopted jobs run before newer ones', async () => {
     queueOld(oldPick)
+    queueOld(oldWhite)
     w.outbox.adoptLegacyJobs()
     await w.tote.startSession(w.device).catch(() => null) // refused: a change is waiting
     await drain(w)
-    expect(w.sheets.rows(TABS.log).map(r => r[2])).toEqual(['pick'])
+    expect(w.sheets.rows(TABS.log).map(r => r[2])).toEqual(['check', 'pick'])
+  })
+
+  /** A job saved by the version with Log receipts but no fences (c926652 to 2ff51c3). */
+  const receiptJob = (op: string, sku: string, add: number, orderNo: string) => ({
+    v: 2, op, sessionId: 1, kind: 'pick', time: '2026-11-29 18:00:00',
+    stock: [{ sku, delta: -add }],
+    orders: [{ orderNo, sku, add }],
+    log: [{ event: 'pick', sku, order: `${orderNo} x${add}`, change: `-${add}`, detail: '', stockSku: sku }],
+  })
+  const queueReceipt = (job: { op: string }, tries = 0) =>
+    w.db.prepare(`INSERT INTO outbox (shop_id, session_id, op, job, status, tries, next_try_at, created_at) VALUES (1, 1, ?, ?, 'waiting', ?, 0, 0)`).run(job.op, JSON.stringify(job), tries)
+
+  it('holds a job whose write may have landed without a receipt, when the Log had no Op column', async () => {
+    // The older version's pick landed (Jute 4 to 1, #1044 Picked 2) in a Log with no Op column, and its reply was lost.
+    const log = w.sheets.tab(TABS.log)
+    log[0] = log[0].slice(0, 9)
+    setOnHand('BAG-JUT', 1)
+    const g = w.sheets.tab(TABS.orders)
+    g.find(r => r[1] === '#1044' && r[4] === 'BAG-JUT')![w.sheets.col(TABS.orders, 'Picked')] = 2
+    log.push(['2026-11-29 18:00:00', 'S1', 'pick', 'BAG-JUT', '#1044 x2', '-2', 3, 1, ''])
+    queueReceipt(receiptJob('aaaaaaaaaaaa', 'BAG-JUT', 2, '#1044'), 1)
+    queueReceipt(receiptJob('bbbbbbbbbbbb', 'MUG-WHT', 1, '#1045'))
+    w.outbox.adoptLegacyJobs()
+    await drain(w)
+    expect(onHand(w, 'BAG-JUT')).toBe(1)
+    expect(w.sheets.orderCell('#1044', 'BAG-JUT', 'Picked')).toBe(2)
+    expect(w.sheets.rows(TABS.log).map(r => r[2])).toEqual(['pick', 'check', 'pick'])
+    expect(onHand(w, 'MUG-WHT')).toBe(11) // the job behind it never ran, so it runs
+    expect(w.outbox.notice(1)).toBe('Sheet changed: check the Log')
+  })
+
+  it('runs the first job of the older version when the Log shows it never landed, and recovers one that did', async () => {
+    queueReceipt(receiptJob('cccccccccccc', 'BAG-JUT', 2, '#1044'), 1)
+    w.outbox.adoptLegacyJobs()
+    await drain(w)
+    expect(onHand(w, 'BAG-JUT')).toBe(2) // no receipt in a Log with an Op column: it never landed
+    const v = world()
+    v.sheets.tab(TABS.log).push(['2026-11-29 18:00:00', 'S1', 'pick', 'BAG-JUT', '#1044 x2', '-2', 4, 2, '', 'dddddddddddd'])
+    const g = v.sheets.tab(TABS.stock)
+    g[g.findIndex(r => r[0] === 'BAG-JUT')][v.sheets.col(TABS.stock, 'On hand')] = 2
+    v.db.prepare(`INSERT INTO outbox (shop_id, session_id, op, job, status, tries, next_try_at, created_at) VALUES (1, 1, ?, ?, 'waiting', 1, 0, 0)`).run('dddddddddddd', JSON.stringify(receiptJob('dddddddddddd', 'BAG-JUT', 2, '#1044')))
+    v.outbox.adoptLegacyJobs()
+    await drain(v)
+    expect(onHand(v, 'BAG-JUT')).toBe(2) // its receipt is in the Log: not written again
+    expect(v.sheets.rows(TABS.log)).toHaveLength(1)
   })
 
   it('opens a database where two sessions were left open, keeping the newest', () => {

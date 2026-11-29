@@ -6,6 +6,7 @@ import { openDb } from '../src/db.js'
 import { Outbox } from '../src/outbox.js'
 import { CODE_TTL_MS, Pairing } from '../src/pairing.js'
 import { SheetError } from '../src/sheet/api.js'
+import { TABS } from '../src/sheet/schema.js'
 import { Tote } from '../src/tote.js'
 import { MemorySheets as FakeSheets } from '../src/sheet/memory.js'
 
@@ -31,7 +32,7 @@ function server(opts: { sheetId?: string; sheets?: FakeSheets } = {}) {
     sheetId: opts.sheetId ?? '',
     serviceAccountEmail: 'tote@proj.iam.gserviceaccount.com',
   })
-  return { app, clock, sheets, db }
+  return { app, clock, sheets, db, outbox }
 }
 
 const form = (fields: Record<string, string>) => {
@@ -141,7 +142,7 @@ describe('glasses API', () => {
     const ready = await (await app.request('/api/state', auth(t))).json() as { phase: string; preview: { orders: number } }
     expect(ready.phase).toBe('ready')
     expect(ready.preview.orders).toBe(6)
-    const s = await (await app.request('/api/session/start', { method: 'POST', ...auth(t) })).json() as { picks: { id: number; sku: string }[] }
+    const s = await (await app.request('/api/session/start', { method: 'POST', ...auth(t) })).json() as { sessionId: number; picks: { id: number; sku: string }[] }
     const jute = s.picks.find(p => p.sku === 'BAG-JUT')!
     const mug = s.picks.find(p => p.sku === 'MUG-BLU')!
     const toggled = await (await app.request(`/api/picks/${jute.id}/toggle`, { method: 'POST', body: JSON.stringify({ to: 'picked' }), headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t}` } })).json() as { picks: { status: string }[] }
@@ -153,8 +154,9 @@ describe('glasses API', () => {
     const again = await app.request(`/api/picks/${mug.id}/toggle`, { method: 'POST', ...auth(t) })
     expect(again.status).toBe(409)
     expect(await again.json()).toEqual({ error: 'short', message: 'Hold to change the count' })
-    const pack = await app.request('/api/session/pack', { method: 'POST', ...auth(t) })
+    const pack = await app.request('/api/session/pack', { method: 'POST', body: JSON.stringify({ sessionId: s.sessionId }), headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t}` } })
     expect(pack.status).toBe(409)
+    expect((await app.request('/api/session/pack', { method: 'POST', ...auth(t) })).status).toBe(400)
   })
 
   it('answers a repeated Idempotency-Key with the saved result instead of acting twice', async () => {
@@ -175,15 +177,76 @@ describe('glasses API', () => {
     const c = await post('confirm-2', 1) // a deliberate recount gets a new key and runs
     expect(c.status).toBe(200)
     expect(shortJobs()).toBe(2)
-    const d = await post('confirm-3', 1) // the same count again changes nothing
+    const d = await post('confirm-3', 1) // a new confirmation of the same count still counts
     expect(d.status).toBe(200)
-    expect(shortJobs()).toBe(2)
+    expect(shortJobs()).toBe(3)
+  })
+
+  it('puts the shelf count in the Sheet again on a fresh confirmation of the same number', async () => {
+    const { app, db, sheets, outbox } = server()
+    const t = await pair(app)
+    const s = await (await app.request('/api/session/start', { method: 'POST', ...auth(t) })).json() as { picks: { id: number; sku: string }[] }
+    const mug = s.picks.find(p => p.sku === 'MUG-BLU')!
+    const short = (key: string, found: number) => app.request(`/api/picks/${mug.id}/short`, {
+      method: 'POST', body: JSON.stringify({ found }),
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t}`, 'Idempotency-Key': key },
+    })
+    const drain = async () => {
+      for (let i = 0; i < 50 && (await outbox.runOnce(1)) !== 'empty'; i++) { /* every queued write */ }
+    }
+    const attempt = () => (db.prepare(`SELECT attempt FROM notes`).get() as { attempt: string | null }).attempt
+    expect((await short('k-1', 2)).status).toBe(200)
+    await drain()
+    expect(sheets.cell(TABS.stock, 'SKU', 'MUG-BLU', 'On hand')).toBe(0)
+    const firstDraft = attempt()
+    // The seller types 7 into On hand, then the picker confirms 2 again.
+    const g = sheets.tab(TABS.stock)
+    g[g.findIndex(r => r[0] === 'MUG-BLU')][sheets.col(TABS.stock, 'On hand')] = 7
+    expect((await short('k-2', 2)).status).toBe(200)
+    await drain()
+    expect(sheets.cell(TABS.stock, 'SKU', 'MUG-BLU', 'On hand')).toBe(0)
+    const logEvents = sheets.rows(TABS.log).map(r => r[sheets.col(TABS.log, 'Event')])
+    expect(logEvents.filter(e => e === 'short')).toHaveLength(2)
+    expect(attempt()).not.toBe(firstDraft) // the unapproved note is drafted again
+  })
+
+  it('never lets an old key act again after a newer action', async () => {
+    const { app, db } = server()
+    const t = await pair(app)
+    const s = await (await app.request('/api/session/start', { method: 'POST', ...auth(t) })).json() as { picks: { id: number; sku: string }[] }
+    const mug = s.picks.find(p => p.sku === 'MUG-BLU')!
+    const jute = s.picks.find(p => p.sku === 'BAG-JUT')!
+    const post = (path: string, body: unknown, key: string) => app.request(path, {
+      method: 'POST', body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t}`, 'Idempotency-Key': key },
+    })
+    const jobs = (kind: string) => (db.prepare(`SELECT COUNT(*) n FROM outbox WHERE job LIKE ?`).get(`%"kind":"${kind}"%`) as { n: number }).n
+    const pick = (id: number) => (db.prepare(`SELECT status, found FROM picks WHERE id = ?`).get(id) as { status: string; found: number | null })
+
+    // A count of 2 goes through, the server stops before saving its answer, then a recount of 1.
+    expect((await post(`/api/picks/${mug.id}/short`, { found: 2 }, 'k-two')).status).toBe(200)
+    db.prepare(`DELETE FROM actions`).run()
+    expect((await post(`/api/picks/${mug.id}/short`, { found: 1 }, 'k-one')).status).toBe(200)
+    const replay = await post(`/api/picks/${mug.id}/short`, { found: 2 }, 'k-two')
+    expect(replay.status).toBe(200)
+    expect((await replay.json() as { result: { found: number } }).result.found).toBe(2) // its own answer
+    expect(pick(mug.id).found).toBe(1) // but the newer count stands
+    expect(jobs('short')).toBe(2)
+
+    // The same for a pick and its undo.
+    expect((await post(`/api/picks/${jute.id}/toggle`, { to: 'picked' }, 'k-pick')).status).toBe(200)
+    db.prepare(`DELETE FROM actions`).run()
+    expect((await post(`/api/picks/${jute.id}/toggle`, { to: 'open' }, 'k-undo')).status).toBe(200)
+    expect((await post(`/api/picks/${jute.id}/toggle`, { to: 'picked' }, 'k-pick')).status).toBe(200)
+    expect(pick(jute.id).status).toBe('open')
+    expect(jobs('pick')).toBe(1)
+    expect(jobs('unpick')).toBe(1)
   })
 
   it('does not repeat a short or a finish when the server stopped before saving the answer', async () => {
     const { app, db } = server()
     const t = await pair(app)
-    const s = await (await app.request('/api/session/start', { method: 'POST', ...auth(t) })).json() as { picks: { id: number; sku: string }[] }
+    const s = await (await app.request('/api/session/start', { method: 'POST', ...auth(t) })).json() as { sessionId: number; picks: { id: number; sku: string }[] }
     const mug = s.picks.find(p => p.sku === 'MUG-BLU')!
     const short = (key: string) => app.request(`/api/picks/${mug.id}/short`, {
       method: 'POST', body: JSON.stringify({ found: 2 }),
@@ -203,8 +266,9 @@ describe('glasses API', () => {
     for (const p of s.picks.filter(p => p.sku !== 'MUG-BLU')) {
       await app.request(`/api/picks/${p.id}/toggle`, { method: 'POST', body: JSON.stringify({ to: 'picked' }), headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t}` } })
     }
-    expect((await app.request('/api/session/pack', { method: 'POST', ...auth(t) })).status).toBe(200)
-    const finish = () => app.request('/api/session/finish', { method: 'POST', headers: { Authorization: `Bearer ${t}`, 'Idempotency-Key': 'k-finish' } })
+    const session = JSON.stringify({ sessionId: s.sessionId })
+    expect((await app.request('/api/session/pack', { method: 'POST', body: session, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t}` } })).status).toBe(200)
+    const finish = () => app.request('/api/session/finish', { method: 'POST', body: session, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t}`, 'Idempotency-Key': 'k-finish' } })
     const done = await finish()
     expect(done.status).toBe(200)
     const summary = (await done.json() as { summary: unknown }).summary
@@ -213,6 +277,53 @@ describe('glasses API', () => {
     expect(again.status).toBe(200)
     expect((await again.json() as { summary: unknown }).summary).toEqual(summary)
     expect(count('finish')).toBe(1)
+  })
+
+  it('never lets a repeated Start packing or Finish act on a later session', async () => {
+    const { app, db, sheets, outbox } = server()
+    const t = await pair(app)
+    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${t}` }
+    const post = (path: string, body: unknown, key?: string) =>
+      app.request(path, { method: 'POST', body: JSON.stringify(body), headers: key ? { ...headers, 'Idempotency-Key': key } : headers })
+    type Session = { sessionId: number; picks: { id: number }[] }
+    const pickAll = async (s: Session) => {
+      for (const p of s.picks) expect((await post(`/api/picks/${p.id}/toggle`, { to: 'picked' })).status).toBe(200)
+    }
+    const drain = async () => {
+      for (let i = 0; i < 50 && (await outbox.runOnce(1)) !== 'empty'; i++) { /* every queued write */ }
+    }
+    const now = async () => await (await app.request('/api/state', auth(t))).json() as { phase: string; sessionId: number | null }
+
+    const a = await (await post('/api/session/start', {})).json() as Session
+    await pickAll(a)
+    const packedA = await post('/api/session/pack', { sessionId: a.sessionId }, 'k-pack-a')
+    expect(packedA.status).toBe(200)
+    const firstOrder = (await packedA.json() as { orders: { id: number }[] }).orders[0]
+    expect((await post(`/api/orders/${firstOrder.id}/packed`, {})).status).toBe(200)
+    const finishA = await post('/api/session/finish', { sessionId: a.sessionId }, 'k-finish-a')
+    expect(finishA.status).toBe(200)
+    const summaryA = (await finishA.json() as { summary: { packed: number } }).summary
+    expect(summaryA.packed).toBe(1)
+    await drain()
+
+    // The next session starts on a fresh copy of the orders.
+    sheets.tabs = FakeSheets.sample().tabs
+    const b = await (await post('/api/session/start', {})).json() as Session
+    expect(b.sessionId).not.toBe(a.sessionId)
+    await pickAll(b)
+
+    // The server stopped before it saved the answers for session A, and those actions come again.
+    db.prepare(`DELETE FROM actions`).run()
+    const packAgain = await post('/api/session/pack', { sessionId: a.sessionId }, 'k-pack-a')
+    expect(packAgain.status).toBe(200)
+    expect(await now()).toMatchObject({ phase: 'picking', sessionId: b.sessionId })
+
+    expect((await post('/api/session/pack', { sessionId: b.sessionId }, 'k-pack-b')).status).toBe(200)
+    const finishAgain = await post('/api/session/finish', { sessionId: a.sessionId }, 'k-finish-a')
+    expect(finishAgain.status).toBe(200)
+    expect((await finishAgain.json() as { summary: unknown }).summary).toEqual(summaryA)
+    expect(await now()).toMatchObject({ phase: 'packing', sessionId: b.sessionId })
+    expect((db.prepare(`SELECT phase FROM sessions WHERE id = ?`).get(b.sessionId) as { phase: string }).phase).toBe('packing')
   })
 
   it('answers /health', async () => {

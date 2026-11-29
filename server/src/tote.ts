@@ -28,7 +28,7 @@ interface NoteRow { id: number; order_id: number; message: string; source: 'clau
 
 /** A device that hasn't been seen for this long no longer holds the Sheet's session. */
 const STALE_DEVICE_MS = 10 * 60 * 1000
-/** How long after Finish a repeated Finish gets the same summary, and the lens can refresh it. */
+/** How long after Finish the lens can refresh that session's summary (lastSummary). */
 const FINISHED_KEEP_MS = 10 * 60 * 1000
 
 /** The Reorder list for the lens, from what the Finish write found: lowest On hand first. */
@@ -63,7 +63,10 @@ export class Tote {
     outbox.onDone = (job, result) => this.jobDone(job, result)
   }
 
-  /** When the Finish write lands, even after Finish answered, the summary takes the Reorder list it found. */
+  /**
+   * When the Finish write lands, even after Finish answered, the summary takes the Reorder list
+   * it found. The outbox calls this in the transaction that marks the job done.
+   */
   private jobDone(job: Job, result: JobResult) {
     if (job.kind !== 'finish' || !job.sessionId || result.partial) return
     const row = this.db.prepare(`SELECT summary FROM sessions WHERE id = ?`).get(job.sessionId) as { summary: string | null } | undefined
@@ -139,6 +142,34 @@ export class Tote {
     return s
   }
 
+  /**
+   * One of this device's sessions, by id, in any phase. Start packing and Finish name the
+   * session they were meant for, so a repeat that arrives after it ended can't act on a later one.
+   */
+  private ownSession(device: Device, sessionId: number): SessionRow {
+    const s = this.db.prepare(`SELECT * FROM sessions WHERE id = ? AND shop_id = ? AND device_id = ?`).get(sessionId, device.shopId, device.id) as SessionRow | undefined
+    if (!s) throw new ToteError(409, 'no_session', 'No session open. Tap to start')
+    return s
+  }
+
+  /**
+   * The receipt of an action this device already made with this Idempotency-Key. Each action
+   * saves one in the same transaction as its change, so a repeat (say, after the server stopped
+   * before its answer was saved) gets that action's answer, and a new key always acts.
+   */
+  private receipt(device: Device, key: string | undefined): { sessionId: number | null; result: unknown } | null {
+    if (!key) return null
+    const r = this.db.prepare(`SELECT session_id, result FROM receipts WHERE device_id = ? AND key = ?`).get(device.id, key) as { session_id: number | null; result: string | null } | undefined
+    return r ? { sessionId: r.session_id, result: r.result === null ? null : JSON.parse(r.result) } : null
+  }
+
+  /** Call inside the transaction that makes the change. */
+  private saveReceipt(device: Device, key: string | undefined, sessionId: number | null, result?: unknown) {
+    if (!key) return
+    this.db.prepare(`INSERT INTO receipts (device_id, key, session_id, result, created_at) VALUES (?, ?, ?, ?, ?)`)
+      .run(device.id, key, sessionId, result === undefined ? null : JSON.stringify(result), this.now())
+  }
+
   private bump(sessionId: number) {
     this.db.prepare(`UPDATE sessions SET version = version + 1 WHERE id = ?`).run(sessionId)
   }
@@ -160,7 +191,8 @@ export class Tote {
   }
 
   /** Reads the Sheet and builds the session, or resumes this device's open session. */
-  async startSession(device: Device): Promise<StateResponse> {
+  async startSession(device: Device, key?: string): Promise<StateResponse> {
+    if (this.receipt(device, key)) return this.state(device)
     const open = this.openSessionForShop(device.shopId)
     if (open) {
       if (open.device_id === device.id) return this.state(device)
@@ -190,18 +222,18 @@ export class Tote {
 
     let sessionId: number
     try {
-      sessionId = this.createSession(device, plan, stock)
+      sessionId = this.createSession(device, plan, stock, key)
     } catch (err) {
       // Another start won the race while this one read the Sheet. SQLite's unique index
       // allows one open session per shop, so look again: resume it or refuse.
-      if (String((err as { code?: string })?.code ?? '').startsWith('SQLITE_CONSTRAINT')) return this.startSession(device)
+      if (String((err as { code?: string })?.code ?? '').startsWith('SQLITE_CONSTRAINT')) return this.startSession(device, key)
       throw err
     }
     log.info('session.start', { shop: device.shopId, session: sessionId, orders: plan.orders.length, picks: plan.picks.length, units: plan.units })
     return this.state(device)
   }
 
-  private createSession(device: Device, plan: ReturnType<typeof buildPlan>, stock: { key: string; item: string }[]): number {
+  private createSession(device: Device, plan: ReturnType<typeof buildPlan>, stock: { key: string; item: string }[], key?: string): number {
     return this.db.transaction(() => {
       if (this.openSessionForShop(device.shopId)) {
         const e = new Error('open session exists') as Error & { code: string }
@@ -226,6 +258,7 @@ export class Tote {
           insLine.run(sid, l.need > 0 ? pickIds.get(l.key) ?? null : null, oid, l.sku, itemByKey.get(l.key) ?? l.sku, l.qty, l.pickedBefore, linePos++)
         }
       })
+      this.saveReceipt(device, key, sid)
       return sid
     })()
   }
@@ -258,7 +291,8 @@ export class Tote {
   }
 
   /** Tap on a pick: marks it picked, or undoes it. `to` makes retries safe. */
-  togglePick(device: Device, pickId: number, to?: 'picked' | 'open'): StateResponse {
+  togglePick(device: Device, pickId: number, to?: 'picked' | 'open', key?: string): StateResponse {
+    if (this.receipt(device, key)) return this.state(device)
     const { session, pick } = this.pickOf(device, pickId)
     if (session.phase !== 'picking') throw new ToteError(409, 'not_picking')
     if (pick.status === 'short') throw new ToteError(409, 'short', 'Hold to change the count')
@@ -294,14 +328,21 @@ export class Tote {
       this.db.prepare(`UPDATE picks SET status = ?, last_op = ? WHERE id = ?`).run(target, picking ? op : null, pick.id)
       this.bump(session.id)
       enqueue(this.db, device.shopId, job, this.now())
+      this.saveReceipt(device, key, session.id)
     })()
     this.outbox.wake(device.shopId)
     log.info('pick.toggle', { shop: device.shopId, session: session.id, pick: pick.id, to: target })
     return this.state(device)
   }
 
-  /** Short shelf: gives the found units to the oldest orders first and sets On hand to 0. */
-  shortPick(device: Device, pickId: number, found: number): StateResponse & { result: ShortResult } {
+  /**
+   * Short shelf: gives the found units to the oldest orders first and sets On hand to 0. Every
+   * confirmation counts, even of the same number: it puts the shelf count in the Sheet again
+   * and redrafts unapproved notes. A repeated key gets the first answer and changes nothing.
+   */
+  shortPick(device: Device, pickId: number, found: number, key?: string): StateResponse & { result: ShortResult } {
+    const prior = this.receipt(device, key)
+    if (prior) return { ...this.state(device), result: prior.result as ShortResult }
     const { session, pick } = this.pickOf(device, pickId)
     if (session.phase !== 'picking') throw new ToteError(409, 'not_picking')
     const n = Math.round(Number(found))
@@ -310,11 +351,8 @@ export class Tote {
     const lines = this.pickLines(pick.id)
     const alloc = allocate(lines.map(l => ({ id: l.id, need: l.qty - l.picked_before })), n)
     const touchedOrders = [...new Set(lines.map(l => l.order_id))]
-    // The same count again changes nothing. This also makes a retried request safe when the
-    // server stopped after saving the short but before it could answer.
-    const repeat = pick.status === 'short' && pick.found === n
     const drafts: { orderId: number; attempt: string }[] = []
-    if (!repeat) this.db.transaction(() => {
+    const result = this.db.transaction((): ShortResult => {
       const setLine = this.db.prepare(`UPDATE lines SET picked_now = ? WHERE id = ?`)
       const job: Job = { op: newOp(), sessionId: session.id, kind: 'short', time: nowText(new Date(this.now())), orders: [], log: [] }
       for (const l of lines) {
@@ -344,21 +382,22 @@ export class Tote {
       }
       this.bump(session.id)
       enqueue(this.db, device.shopId, job, this.now())
+      const drafting = touchedOrders.filter(id => this.orderIsShort(id))
+        .map(id => (this.db.prepare(`SELECT order_no FROM orders WHERE id = ?`).get(id) as { order_no: string }).order_no)
+      const out: ShortResult = {
+        item: pick.item, found: n, need: pick.need,
+        orders: lines.map(l => ({ orderNo: l.order_no, got: alloc.get(l.id) ?? 0, qty: l.qty - l.picked_before })),
+        drafting: drafting.filter(o => {
+          const note = this.db.prepare(`SELECT n.status FROM notes n JOIN orders o ON o.id = n.order_id WHERE o.session_id = ? AND o.order_no = ?`).get(session.id, o) as { status: string } | undefined
+          return note?.status !== 'approved'
+        }),
+      }
+      this.saveReceipt(device, key, session.id, out)
+      return out
     })()
-    if (!repeat) this.outbox.wake(device.shopId)
+    this.outbox.wake(device.shopId)
     for (const d of drafts) this.dispatchDraft(session.id, d.orderId, d.attempt)
-
-    const drafting = touchedOrders.filter(id => this.orderIsShort(id))
-      .map(id => (this.db.prepare(`SELECT order_no FROM orders WHERE id = ?`).get(id) as { order_no: string }).order_no)
-    log.info('pick.short', { shop: device.shopId, session: session.id, pick: pick.id, found: n, need: pick.need, repeat })
-    const result: ShortResult = {
-      item: pick.item, found: n, need: pick.need,
-      orders: lines.map(l => ({ orderNo: l.order_no, got: alloc.get(l.id) ?? 0, qty: l.qty - l.picked_before })),
-      drafting: drafting.filter(o => {
-        const note = this.db.prepare(`SELECT n.status FROM notes n JOIN orders o ON o.id = n.order_id WHERE o.session_id = ? AND o.order_no = ?`).get(session.id, o) as { status: string } | undefined
-        return note?.status !== 'approved'
-      }),
-    }
+    log.info('pick.short', { shop: device.shopId, session: session.id, pick: pick.id, found: n, need: pick.need })
     return { ...this.state(device), result }
   }
 
@@ -437,17 +476,23 @@ export class Tote {
   }
 
   /** "Start packing". Refuses while a pick is open. */
-  startPacking(device: Device): StateResponse {
-    const session = this.requireSession(device)
-    if (session.phase === 'packing') return this.state(device)
+  startPacking(device: Device, sessionId: number, key?: string): StateResponse {
+    if (this.receipt(device, key)) return this.state(device)
+    const session = this.ownSession(device, sessionId)
+    // Already packing, or finished since: a repeat, so it changes nothing.
+    if (session.phase !== 'picking') return this.state(device)
     const open = (this.db.prepare(`SELECT COUNT(*) n FROM picks WHERE session_id = ? AND status = 'open'`).get(session.id) as { n: number }).n
     if (open > 0) throw new ToteError(409, 'open_picks', `Start packing · ${open} open`)
-    this.db.prepare(`UPDATE sessions SET phase = 'packing', version = version + 1 WHERE id = ?`).run(session.id)
+    this.db.transaction(() => {
+      this.db.prepare(`UPDATE sessions SET phase = 'packing', version = version + 1 WHERE id = ?`).run(session.id)
+      this.saveReceipt(device, key, session.id)
+    })()
     log.info('session.pack', { shop: device.shopId, session: session.id })
     return this.state(device)
   }
 
-  orderPacked(device: Device, orderId: number): StateResponse {
+  orderPacked(device: Device, orderId: number, key?: string): StateResponse {
+    if (this.receipt(device, key)) return this.state(device)
     const session = this.requireSession(device)
     if (session.phase !== 'packing') throw new ToteError(409, 'not_packing')
     const order = this.db.prepare(`SELECT * FROM orders WHERE id = ? AND session_id = ?`).get(orderId, session.id) as OrderRowDb | undefined
@@ -476,6 +521,7 @@ export class Tote {
       if (status === 'short' && !this.db.prepare(`SELECT 1 FROM notes WHERE order_id = ?`).get(orderId)) draft = this.markDrafting(orderId)
       this.bump(session.id)
       enqueue(this.db, device.shopId, job, this.now())
+      this.saveReceipt(device, key, session.id)
     })()
     this.outbox.wake(device.shopId)
     if (draft) this.dispatchDraft(session.id, orderId, draft)
@@ -483,7 +529,8 @@ export class Tote {
     return this.state(device)
   }
 
-  decideNote(device: Device, noteId: number, decision: 'approved' | 'skipped'): StateResponse {
+  decideNote(device: Device, noteId: number, decision: 'approved' | 'skipped', key?: string): StateResponse {
+    if (this.receipt(device, key)) return this.state(device)
     const session = this.requireSession(device)
     const note = this.db.prepare(
       `SELECT n.*, o.order_no, o.customer, o.customer_first, o.contact FROM notes n JOIN orders o ON o.id = n.order_id WHERE n.id = ? AND o.session_id = ?`,
@@ -507,6 +554,7 @@ export class Tote {
         messages: [{ Time: time, Order: note.order_no, Customer: note.customer, Contact: note.contact, Message: full, 'Send link': link, Status: label }],
         log: [{ event: `note ${label.toLowerCase()}`, sku: '', order: note.order_no, change: '', detail: 'Messages row added' }],
       }, this.now())
+      this.saveReceipt(device, key, session.id)
     })()
     this.outbox.wake(device.shopId)
     log.info('note.decided', { shop: device.shopId, session: session.id, note: noteId, decision })
@@ -539,21 +587,21 @@ export class Tote {
    * for that write, so the Reorder list on the lens comes from the same On hand values the
    * Reorder tab got. If the Sheet is slow, the lens shows the session's own estimate.
    */
-  async finish(device: Device): Promise<{ summary: Summary; state: StateResponse }> {
-    const session = this.sessionFor(device)
-    if (!session) {
-      // Finish again just after it went through (say, its answer was lost and the server
-      // restarted): answer with the same summary instead of "no session".
-      const last = this.lastFinished(device)
-      if (last) return { summary: last, state: { ...this.state(device), summary: last } }
-      throw new ToteError(409, 'no_session', 'No session open. Tap to start')
+  async finish(device: Device, sessionId: number, key?: string): Promise<{ summary: Summary; state: StateResponse }> {
+    const prior = this.receipt(device, key)
+    const session = this.ownSession(device, prior?.sessionId ?? sessionId)
+    if (session.phase === 'done') {
+      // A repeat of a Finish that went through (say, its answer was lost and the server
+      // restarted): the same summary, and no change to any later session.
+      const summary = this.savedSummary(session.id)
+      return { summary, state: { ...this.state(device), summary } }
     }
     if (session.phase !== 'packing') throw new ToteError(409, 'not_packing')
     const summary = this.summary(session.id)
     const picks = this.picks(session.id)
     const queued = this.db.transaction(() => {
       this.db.prepare(`UPDATE sessions SET phase = 'done', summary = ?, finished_at = ?, version = version + 1 WHERE id = ?`).run(JSON.stringify(summary), this.now(), session.id)
-      return enqueue(this.db, device.shopId, {
+      const job = enqueue(this.db, device.shopId, {
         sessionId: session.id,
         kind: 'finish',
         time: nowText(new Date(this.now())),
@@ -563,13 +611,14 @@ export class Tote {
           detail: `${summary.packed} packed, ${summary.short} short; picked ${summary.unitsPicked} of ${summary.unitsNeeded} units; ${summary.notesReady} note${summary.notesReady === 1 ? '' : 's'} in Messages`,
         }],
       }, this.now())
+      this.saveReceipt(device, key, session.id)
+      return job
     })()
     this.outbox.wake(device.shopId)
     this.previewCache.delete(device.shopId)
     const done = this.finishWaitMs > 0 ? await this.outbox.waitFor(queued.id, this.finishWaitMs) : this.outbox.jobState(queued.id)
-    // When the write has landed, jobDone already put its Reorder list in the saved summary.
-    const saved = (this.db.prepare(`SELECT summary FROM sessions WHERE id = ?`).get(session.id) as { summary: string }).summary
-    const final = JSON.parse(saved) as Summary
+    // When the write has landed, the summary takes the Reorder list it found.
+    const final = this.savedSummary(session.id)
     log.info('session.finish', { shop: device.shopId, session: session.id, sheet: done?.status ?? 'unknown', ...final })
     const state = this.state(device)
     return { summary: final, state: { ...state, summary: final } }
@@ -578,9 +627,23 @@ export class Tote {
   /** This device's last finished session's summary, for a while after Finish. */
   private lastFinished(device: Device): Summary | null {
     const row = this.db.prepare(
-      `SELECT summary FROM sessions WHERE shop_id = ? AND device_id = ? AND phase = 'done' AND summary IS NOT NULL AND finished_at >= ? ORDER BY id DESC LIMIT 1`,
-    ).get(device.shopId, device.id, this.now() - FINISHED_KEEP_MS) as { summary: string } | undefined
-    return row ? JSON.parse(row.summary) as Summary : null
+      `SELECT id FROM sessions WHERE shop_id = ? AND device_id = ? AND phase = 'done' AND summary IS NOT NULL AND finished_at >= ? ORDER BY id DESC LIMIT 1`,
+    ).get(device.shopId, device.id, this.now() - FINISHED_KEEP_MS) as { id: number } | undefined
+    return row ? this.savedSummary(row.id) : null
+  }
+
+  /**
+   * A finished session's saved summary. Once its Finish job is done, the Reorder list is the one
+   * that job's result records (what the Reorder tab got), so the two can never disagree.
+   */
+  private savedSummary(sessionId: number): Summary {
+    const row = this.db.prepare(`SELECT summary FROM sessions WHERE id = ?`).get(sessionId) as { summary: string | null }
+    const summary = row.summary ? JSON.parse(row.summary) as Summary : this.summary(sessionId)
+    const job = this.db.prepare(
+      `SELECT result FROM outbox WHERE session_id = ? AND status = 'done' AND result IS NOT NULL AND json_extract(job, '$.kind') = 'finish' ORDER BY id DESC LIMIT 1`,
+    ).get(sessionId) as { result: string } | undefined
+    const result = job ? JSON.parse(job.result) as JobResult : null
+    return result && !result.partial ? { ...summary, reorder: reorderNames(result) } : summary
   }
 
   // ---------- state ----------

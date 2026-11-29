@@ -27,6 +27,8 @@ export interface OrderRow {
   picked: number
   /** What tells this row apart wherever a sort moves it: every cell except Status, Picked and Note, which Tote writes. */
   print: string
+  /** Every cell. Rows with the same `full` can't be told apart at all, so it can't matter which is which. */
+  full: string
 }
 
 export interface Settings {
@@ -137,6 +139,7 @@ export function readOrders(grid: Grid): { cols: OrderCols; rows: OrderRow[] } {
       status: cols.status !== undefined ? text(r[cols.status]) : '',
       picked: cols.picked !== undefined ? Math.max(0, Math.round(toNumber(r[cols.picked]) ?? 0)) : 0,
       print: printOf(r, own),
+      full: printOf(r, new Set()),
     })
   }
   return { cols, rows }

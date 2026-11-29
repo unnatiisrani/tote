@@ -466,12 +466,14 @@ export class App {
   }
 
   private startPacking(): void {
+    const sessionId = this.state?.sessionId
+    if (sessionId == null) return this.showFlash('No session open. Tap to start')
     const nav = this.nav
     this.showFlash('Starting packing...')
     const key = newActionKey()
     this.enqueue({
       label: 'pack',
-      run: () => this.api.pack(key),
+      run: () => this.api.pack(sessionId, key),
       done: () => {
         if (this.nav !== nav) return
         this.flash = null
@@ -752,6 +754,8 @@ export class App {
 
   private finish(): void {
     if (this.finishing) return
+    const sessionId = this.state?.sessionId
+    if (sessionId == null) return this.showFlash('No session open. Tap to start')
     this.finishing = true
     // The server waits for queued Sheet writes before it answers, so this can take a few seconds.
     this.showFlash('Finishing...', 15000)
@@ -759,7 +763,7 @@ export class App {
     const key = newActionKey()
     this.enqueue({
       label: 'finish',
-      run: () => this.api.finish(key),
+      run: () => this.api.finish(sessionId, key),
       keepScreen: true,
       settle: () => {
         this.finishing = false

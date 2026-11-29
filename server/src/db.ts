@@ -103,6 +103,16 @@ CREATE TABLE IF NOT EXISTS actions (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (device_id, key)
 );
+-- What each glasses action did, saved in the same transaction as the change it made, so a
+-- repeated Idempotency-Key gets that action's answer even when the HTTP answer wasn't saved.
+CREATE TABLE IF NOT EXISTS receipts (
+  device_id INTEGER NOT NULL,
+  key TEXT NOT NULL,
+  session_id INTEGER,
+  result TEXT,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (device_id, key)
+);
 CREATE INDEX IF NOT EXISTS outbox_shop ON outbox(shop_id, status, id);
 CREATE INDEX IF NOT EXISTS picks_session ON picks(session_id, position);
 CREATE INDEX IF NOT EXISTS lines_session ON lines(session_id);
@@ -165,5 +175,6 @@ export function purgeOld(db: DB, now = Date.now()): number {
   db.prepare(`DELETE FROM outbox WHERE status != 'waiting' AND created_at < ?`).run(cutoff)
   db.prepare(`DELETE FROM pairings WHERE expires_at < ?`).run(cutoff)
   db.prepare(`DELETE FROM actions WHERE created_at < ?`).run(now - 24 * 3600 * 1000)
+  db.prepare(`DELETE FROM receipts WHERE created_at < ?`).run(now - 24 * 3600 * 1000)
   return res.changes
 }

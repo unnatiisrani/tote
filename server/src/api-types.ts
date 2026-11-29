@@ -121,9 +121,10 @@ export interface ApiError {
 // POST /api/picks/:id/toggle  {to?}     -> StateResponse | 409 { error:'short', message:'Hold to change the count' }
 // POST /api/picks/:id/short   {found}   -> StateResponse & { result: ShortResult }
 // POST /api/voice/count?pickId=  (raw PCM s16le 16k mono) -> { transcript, understood, count }
-// POST /api/session/pack               -> StateResponse | 409 { error:'open_picks', message }
+// POST /api/session/pack   {sessionId} -> StateResponse | 409 { error:'open_picks', message }
+//                                         (a repeat for a session already packing or finished changes nothing)
 // POST /api/orders/:id/packed          -> StateResponse
 // POST /api/notes/:id/approve          -> StateResponse | 409 { error:'drafting', message:'Drafting the note...' }
 // POST /api/notes/:id/skip             -> StateResponse
-// POST /api/session/finish             -> { summary: Summary, state: StateResponse } (waits up to ~8 s for the Sheet;
-//                                         a repeat within 10 min of a Finish that went through gets the same summary)
+// POST /api/session/finish {sessionId} -> { summary: Summary, state: StateResponse } (waits up to ~8 s for the Sheet;
+//                                         a repeat for a finished session gets its summary and changes nothing)

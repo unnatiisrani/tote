@@ -118,7 +118,9 @@ export function createApp(deps: AppDeps) {
   })
 
   // Idempotency: the glasses send one Idempotency-Key per user action and reuse it on
-  // retries, so a repeated request gets the saved answer instead of acting twice.
+  // retries, so a repeated request gets the saved answer instead of acting twice. This saves
+  // the exact HTTP answer. Tote also saves a receipt in the same transaction as the change, so a
+  // repeat still acts once when the server stopped before this answer was saved.
   const inflight = new Map<string, Promise<{ status: number; body: string }>>()
   api.use('*', async (c, next) => {
     const key = c.req.header('idempotency-key')
@@ -170,15 +172,17 @@ export function createApp(deps: AppDeps) {
       throw err
     }
   })
-  api.post('/session/start', async c => c.json(await tote.startSession(dev(c))))
+  // The action's key also goes to Tote, which saves a receipt with the change it makes.
+  const keyOf = (c: Context<Env>) => c.req.header('idempotency-key') || undefined
+  api.post('/session/start', async c => c.json(await tote.startSession(dev(c), keyOf(c))))
   api.post('/picks/:id/toggle', async c => {
     const body = await jsonBody(c)
     const to = body.to === 'picked' || body.to === 'open' ? body.to : undefined
-    return c.json(tote.togglePick(dev(c), idParam(c), to))
+    return c.json(tote.togglePick(dev(c), idParam(c), to, keyOf(c)))
   })
   api.post('/picks/:id/short', async c => {
     const body = await jsonBody(c)
-    return c.json(tote.shortPick(dev(c), idParam(c), Number(body.found)))
+    return c.json(tote.shortPick(dev(c), idParam(c), Number(body.found), keyOf(c)))
   })
   api.post('/voice/count', async c => {
     const pick = tote.pickForVoice(dev(c), Number(c.req.query('pickId')))
@@ -197,11 +201,17 @@ export function createApp(deps: AppDeps) {
     log.info('voice.count', { pick: pick.id, understood: res.understood, count: res.count, bytes: buf.byteLength })
     return c.json({ transcript, ...res })
   })
-  api.post('/session/pack', c => c.json(tote.startPacking(dev(c))))
-  api.post('/orders/:id/packed', c => c.json(tote.orderPacked(dev(c), idParam(c))))
-  api.post('/notes/:id/approve', c => c.json(tote.decideNote(dev(c), idParam(c), 'approved')))
-  api.post('/notes/:id/skip', c => c.json(tote.decideNote(dev(c), idParam(c), 'skipped')))
-  api.post('/session/finish', async c => c.json(await tote.finish(dev(c))))
+  // Start packing and Finish name their session, so a late repeat can't act on a newer one.
+  const sessionParam = async (c: Context<Env>) => {
+    const id = Number((await jsonBody(c)).sessionId)
+    if (!Number.isInteger(id)) throw new ToteError(400, 'bad_session')
+    return id
+  }
+  api.post('/session/pack', async c => c.json(tote.startPacking(dev(c), await sessionParam(c), keyOf(c))))
+  api.post('/orders/:id/packed', c => c.json(tote.orderPacked(dev(c), idParam(c), keyOf(c))))
+  api.post('/notes/:id/approve', c => c.json(tote.decideNote(dev(c), idParam(c), 'approved', keyOf(c))))
+  api.post('/notes/:id/skip', c => c.json(tote.decideNote(dev(c), idParam(c), 'skipped', keyOf(c))))
+  api.post('/session/finish', async c => c.json(await tote.finish(dev(c), await sessionParam(c), keyOf(c))))
 
   app.route('/api', api)
   return app

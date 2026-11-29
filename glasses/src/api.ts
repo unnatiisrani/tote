@@ -142,8 +142,9 @@ export class Api {
   voiceCount(pickId: number, pcm: Uint8Array): Promise<VoiceCount> {
     return this.call('POST', `/api/voice/count?pickId=${pickId}`, { raw: pcm, check: v => isObj(v) && typeof v.understood === 'boolean' })
   }
-  pack(key: string): Promise<StateResponse> {
-    return this.call('POST', '/api/session/pack', { key, check: isState })
+  /** Names the session, so a repeat that arrives after it moved on changes nothing. */
+  pack(sessionId: number, key: string): Promise<StateResponse> {
+    return this.call('POST', '/api/session/pack', { body: { sessionId }, key, check: isState })
   }
   packed(orderId: number, key: string): Promise<StateResponse> {
     return this.call('POST', `/api/orders/${orderId}/packed`, { key, check: isState })
@@ -154,7 +155,8 @@ export class Api {
   skip(noteId: number, key: string): Promise<StateResponse> {
     return this.call('POST', `/api/notes/${noteId}/skip`, { key, check: isState })
   }
-  finish(key: string): Promise<{ summary: Summary; state: StateResponse }> {
-    return this.call('POST', '/api/session/finish', { key, timeoutMs: FINISH_TIMEOUT_MS, check: v => isObj(v) && isSummary(v.summary) && isState(v.state) })
+  /** Names the session, so a repeat after it finished gets its summary and can't end a later one. */
+  finish(sessionId: number, key: string): Promise<{ summary: Summary; state: StateResponse }> {
+    return this.call('POST', '/api/session/finish', { body: { sessionId }, key, timeoutMs: FINISH_TIMEOUT_MS, check: v => isObj(v) && isSummary(v.summary) && isState(v.state) })
   }
 }
