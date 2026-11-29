@@ -133,6 +133,22 @@ npx evenhub qr --url "http://<your-LAN-IP>:5174"
 
 Without `SHEET_ID`, the glasses show a 6-character code and the setup URL. Open `<PUBLIC_BASE_URL>/setup` on your phone, enter the code and your Sheet link, and tick "Fill an empty Sheet with sample data" if you want the sample shop. The code lasts 10 minutes and works once.
 
+### Trying it without Google
+
+`SHEETS_MEMORY=1` runs the server against an in-memory copy of the sample shop. It's for development only. `GET /dev/sheet` shows the tabs, and `POST /dev/outage?seconds=30` makes every Sheets call fail like a network outage, so you can watch the queue hold and catch up.
+
+```sh
+cd server && SHEETS_MEMORY=1 SHEET_ID=memory DATABASE_PATH=/tmp/tote-dev.db npm start
+```
+
+### Resetting a demo Sheet between takes
+
+Tote itself never deletes rows. For your own test Sheet only, this script puts back the sample shop and empties Messages, Log and Reorder:
+
+```sh
+cd server && npx tsx ../scripts/reset-demo-sheet.ts "<Sheet link>" --yes
+```
+
 ### Tests
 
 ```sh
