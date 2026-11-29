@@ -94,7 +94,7 @@ serve({ fetch: app.fetch, port: env.port, hostname: '0.0.0.0' }, info => {
   log.info('server.start', {
     port: info.port,
     publicBaseUrl: env.publicBaseUrl,
-    singleSheet: !!env.sheetId,
+    singleSheet: !demo && !!env.sheetId,
     sheets: demo ? 'demo' : memory ? 'memory' : !!env.googleServiceAccountJson,
     claude: !!env.anthropicApiKey,
     stt: env.sttProvider,

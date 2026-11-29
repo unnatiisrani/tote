@@ -20,7 +20,8 @@ RUN mkdir -p /models && curl -fsSL -o /models/ggml-base.en.bin \
 FROM node:24-bookworm-slim AS deps
 WORKDIR /app/server
 COPY server/package.json server/package-lock.json ./
-RUN npm ci --no-audit --no-fund
+# better-sqlite3 ships prebuilt binaries; without --ignore-scripts npm tries to compile it.
+RUN npm ci --no-audit --no-fund --ignore-scripts
 
 FROM node:24-bookworm-slim
 COPY --from=whisper /usr/local/bin/whisper-cli /usr/local/bin/whisper-cli
