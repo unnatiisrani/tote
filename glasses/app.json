@@ -8,7 +8,7 @@
   "entrypoint": "index.html",
   "permissions": [
     { "name": "g2-microphone", "desc": "Hears the count you say on the short-shelf screen, for up to 6 seconds." },
-    { "name": "network", "desc": "Talks to the Tote server, which reads and writes your Google Sheet.", "whitelist": ["http://127.0.0.1:8788"] }
+    { "name": "network", "desc": "Talks to the Tote server, which reads and writes your Google Sheet.", "whitelist": ["https://tote-245606453298.us-central1.run.app"] }
   ],
   "supported_languages": ["en"]
 }

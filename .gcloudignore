@@ -1,0 +1,14 @@
+# What `gcloud builds submit` leaves out of the upload. The Dockerfile needs server/, glasses/dist
+# and docs/try-qr.png. Never upload secrets.
+.git
+.gitignore
+.env
+.env.*
+service-account*.json
+**/node_modules/
+**/*.db
+**/*.db-*
+**/.DS_Store
+glasses/*.ehpk
+docs/screens/
+scripts/

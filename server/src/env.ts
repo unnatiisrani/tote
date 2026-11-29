@@ -17,4 +17,13 @@ export const env = {
   sttProvider: (process.env.STT_PROVIDER || 'local').toLowerCase(),
   deepgramApiKey: process.env.DEEPGRAM_API_KEY || '',
   openaiApiKey: process.env.OPENAI_API_KEY || '',
+  /** DEMO_MODE=1: each pair of glasses gets its own in-memory sample shop (the hosted try-it server). */
+  demoMode: process.env.DEMO_MODE === '1',
+  /** Claude calls allowed in demo mode, per hour and per day, across everyone. */
+  claudePerHour: Number(process.env.CLAUDE_PER_HOUR || 120),
+  claudePerDay: Number(process.env.CLAUDE_PER_DAY || 600),
+  /** A built glasses app (glasses/dist) to serve at /app/, so one HTTPS address serves both. */
+  staticDir: process.env.STATIC_DIR || '',
+  /** A PNG QR code of the /app/ address, shown on the demo start page. */
+  qrPng: process.env.QR_PNG || '',
 }

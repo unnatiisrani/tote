@@ -19,6 +19,8 @@ export interface AppDeps {
   /** Single-sheet mode (dev only). */
   sheetId: string
   serviceAccountEmail: string
+  /** Demo mode: pairing gives the glasses a new demo shop of their own, with no Sheet to link. */
+  demo?: { create(): Promise<{ shopId: number; title: string }> }
 }
 
 const MAX_PCM_BYTES = 16000 * 2 * 6 + 3200 // 6 seconds, plus a little slack
@@ -49,6 +51,16 @@ export function createApp(deps: AppDeps) {
   }
 
   app.post('/api/pair/start', async c => {
+    if (deps.demo) {
+      try {
+        const shop = await deps.demo.create()
+        log.info('demo.paired', { shop: shop.shopId, title: shop.title })
+        return c.json({ token: pairing.pairDirect(shop.shopId), sheetTitle: shop.title })
+      } catch (err) {
+        log.warn('demo.pair', { error: String(err) })
+        return c.json({ error: 'demo_busy', message: 'Demo is busy. Retrying' }, 503)
+      }
+    }
     if (deps.sheetId) {
       try {
         const shop = await connectSingle()
