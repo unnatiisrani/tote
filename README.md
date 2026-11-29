@@ -4,7 +4,7 @@ Pick and pack orders from your Google Sheet on Even G2: one tap per pick updates
 
 Built from scratch on Nov 29; nothing existed before Nov 23.
 
-**Demo video:** _link added after recording_ · **Track:** AI Assistants & Work · **Licence:** MIT
+**[Watch the Tote demo video](https://drive.google.com/file/d/1ZKszrEGjRYUhuR3FxR7bbGPWs_C0xSTS/view?usp=sharing)** · **Track:** AI Assistants & Work · **Licence:** MIT
 
 ## Try it
 
