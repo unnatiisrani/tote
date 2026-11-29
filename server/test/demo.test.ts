@@ -1,3 +1,5 @@
+import jsQR from 'jsqr'
+import { PNG } from 'pngjs'
 import { describe, expect, it } from 'vitest'
 import type { Ai } from '../src/ai.js'
 import { ActionStore } from '../src/actions.js'
@@ -38,7 +40,7 @@ function demoServer() {
       },
     },
   })
-  mountDemo(app, { sheets, appUrl: 'https://tote.example.com/app/', hasQr: false })
+  mountDemo(app, { sheets, appUrl: 'https://tote.example.com/app/' })
   const drain = async () => {
     for (const { id } of db.prepare(`SELECT id FROM shops`).all() as { id: number }[]) {
       for (let i = 0; i < 50 && (await outbox.runOnce(id)) !== 'empty'; i++) { /* every queued write */ }
@@ -102,6 +104,17 @@ describe('demo mode', () => {
     expect(await live.text()).toContain(`Demo shop ${code}`)
     expect((await app.request('/demo/ZZZZ')).status).toBe(404)
     expect((await app.request('/demo/ZZZZ/sheet.json')).status).toBe(404)
+  })
+
+  it("shows a QR code of this server's own app address", async () => {
+    const { app } = demoServer()
+    const home = await (await app.request('/')).text()
+    expect(home).toContain('<img class="qr" src="/qr.png"')
+    const res = await app.request('/qr.png')
+    expect(res.status).toBe(200)
+    expect(res.headers.get('content-type')).toBe('image/png')
+    const png = PNG.sync.read(Buffer.from(await res.arrayBuffer()))
+    expect(jsQR(new Uint8ClampedArray(png.data), png.width, png.height)?.data).toBe('https://tote.example.com/app/')
   })
 
   it("keeps the public pages read-only: a visitor can't clear a finished shop's results", async () => {

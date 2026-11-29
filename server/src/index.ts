@@ -1,6 +1,5 @@
 import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
-import { existsSync, readFileSync } from 'node:fs'
 import { ActionStore } from './actions.js'
 import { ClaudeAi } from './ai.js'
 import { createApp } from './app.js'
@@ -68,9 +67,7 @@ if (env.staticDir) {
   app.use('/app/*', serveStatic({ root: env.staticDir, rewriteRequestPath: p => p.replace(/^\/app/, '') }))
 }
 if (demo) {
-  const qr = env.qrPng && existsSync(env.qrPng) ? readFileSync(env.qrPng) : null
-  if (qr) app.get('/qr.png', c => c.body(qr, 200, { 'content-type': 'image/png', 'cache-control': 'public, max-age=3600' }))
-  mountDemo(app, { sheets: demo, appUrl: `${env.publicBaseUrl}/app/`, hasQr: !!qr })
+  mountDemo(app, { sheets: demo, appUrl: `${env.publicBaseUrl}/app/` })
 }
 
 if (memory) {

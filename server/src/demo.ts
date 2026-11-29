@@ -4,6 +4,7 @@
 
 import { randomInt } from 'node:crypto'
 import type { Hono } from 'hono'
+import QRCode from 'qrcode'
 import type { Ai } from './ai.js'
 import { fallbackNote, type NoteInput } from './domain/text.js'
 import { log } from './log.js'
@@ -155,10 +156,8 @@ function page(title: string, body: string): string {
 
 export interface DemoRoutes {
   sheets: DemoSheets
-  /** The address of the glasses web app on this server, such as https://…/app/ */
+  /** The address of the glasses web app on this server, such as https://…/app/. /qr.png encodes it. */
   appUrl: string
-  /** True when a QR code image of appUrl is served at /qr.png */
-  hasQr: boolean
   now?: () => number
 }
 
@@ -168,6 +167,14 @@ export interface DemoRoutes {
  */
 export function mountDemo(app: Hono<any>, d: DemoRoutes) {
   const now = d.now ?? (() => Date.now())
+
+  // The QR code for the glasses, made from this server's own app address, so a copy on
+  // another host shows its own code.
+  let qr: Promise<Buffer> | null = null
+  app.get('/qr.png', async c => {
+    qr ??= QRCode.toBuffer(d.appUrl, { type: 'png', errorCorrectionLevel: 'M', margin: 2, scale: 8 })
+    return c.body(new Uint8Array(await qr), 200, { 'content-type': 'image/png', 'cache-control': 'public, max-age=3600' })
+  })
 
   app.get('/', c => {
     const shops = [...d.sheets.shops.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 24)
@@ -180,7 +187,7 @@ export function mountDemo(app: Hono<any>, d: DemoRoutes) {
       <h2>1. Open Tote</h2>
       <ol class="steps">
         <li><b>In the Even Hub simulator</b> (no glasses needed; Node 20 or later):<pre>npx @evenrealities/evenhub-simulator@0.9.5 ${esc(d.appUrl)}</pre></li>
-        <li><b>On G2 glasses</b>: in the Even app's developer mode, scan this code, or load <code>${esc(d.appUrl)}</code>.<br>${d.hasQr ? `<img class="qr" src="/qr.png" alt="QR code for ${esc(d.appUrl)}">` : ''}</li>
+        <li><b>On G2 glasses</b>: in the Even app's developer mode, scan this code, or load <code>${esc(d.appUrl)}</code>.<br><img class="qr" src="/qr.png" alt="QR code for ${esc(d.appUrl)}"></li>
       </ol>
       <h2>2. Watch your shop's Sheet</h2>
       <p>The top line of the glasses says <b>TOTE · Demo shop XXXX</b>. Open the shop with that code. Its tabs update as you pick, pack and approve messages.</p>

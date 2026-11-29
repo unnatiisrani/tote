@@ -1,5 +1,5 @@
-# What `gcloud builds submit` leaves out of the upload. The Dockerfile needs server/, glasses/dist
-# and docs/try-qr.png. Never upload secrets.
+# What `gcloud builds submit` leaves out of the upload. The Dockerfile needs server/ and
+# glasses/dist. Never upload secrets.
 .git
 .gitignore
 .env

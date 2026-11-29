@@ -157,7 +157,7 @@ cd server && SHEETS_MEMORY=1 SHEET_ID=memory DATABASE_PATH=/tmp/tote-dev.db npm 
 
 ### Hosting the demo
 
-`DEMO_MODE=1` gives each paired device its own in-memory sample shop, with no Google account or service account on the server. The server then also serves the glasses app from `STATIC_DIR` at `/app/`, a start page at `/`, and a read-only live view of each demo shop's tabs at `/demo/<code>`. Only the paired glasses can reset their shop's sample data, between sessions (`POST /api/demo/reset`). The `Dockerfile` builds that image, with whisper.cpp and its `base.en` model inside for speech. It copies `glasses/dist`, so build the glasses app for the server's HTTPS origin first; that origin must also be in `glasses/app.json`'s network whitelist. This is how the hosted copy runs on Cloud Run:
+`DEMO_MODE=1` gives each paired device its own in-memory sample shop, with no Google account or service account on the server. The server then also serves the glasses app from `STATIC_DIR` at `/app/`, a start page at `/` with a QR code of `PUBLIC_BASE_URL/app/` made at startup, and a read-only live view of each demo shop's tabs at `/demo/<code>`. Only the paired glasses can reset their shop's sample data, between sessions (`POST /api/demo/reset`). The `Dockerfile` builds that image, with whisper.cpp and its `base.en` model inside for speech. It copies `glasses/dist`, so build the glasses app for the server's HTTPS origin first; that origin must also be in `glasses/app.json`'s network whitelist. This is how the hosted copy runs on Cloud Run:
 
 ```sh
 cd glasses && VITE_SERVER_URL=https://<service-url> npm run pack

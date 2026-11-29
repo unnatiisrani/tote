@@ -31,9 +31,8 @@ COPY --from=deps /app/server/node_modules ./node_modules
 COPY server/package.json server/tsconfig.json ./
 COPY server/src ./src
 COPY glasses/dist /app/glasses/dist
-COPY docs/try-qr.png /app/docs/try-qr.png
 ENV NODE_ENV=production PORT=8080 DATABASE_PATH=/tmp/tote.db \
     STT_PROVIDER=local WHISPER_BIN=/usr/local/bin/whisper-cli WHISPER_MODEL=/models/ggml-base.en.bin \
-    STATIC_DIR=/app/glasses/dist QR_PNG=/app/docs/try-qr.png
+    STATIC_DIR=/app/glasses/dist
 EXPOSE 8080
 CMD ["node_modules/.bin/tsx", "src/index.ts"]

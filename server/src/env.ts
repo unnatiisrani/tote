@@ -24,6 +24,4 @@ export const env = {
   claudePerDay: Number(process.env.CLAUDE_PER_DAY || 600),
   /** A built glasses app (glasses/dist) to serve at /app/, so one HTTPS address serves both. */
   staticDir: process.env.STATIC_DIR || '',
-  /** A PNG QR code of the /app/ address, shown on the demo start page. */
-  qrPng: process.env.QR_PNG || '',
 }
