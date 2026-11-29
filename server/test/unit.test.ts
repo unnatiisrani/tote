@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { readSpokenCount, type Ai } from '../src/ai.js'
 import { allocate, buildPlan, compareShelf, smartDefault } from '../src/domain/plan.js'
 import { draftIsUsable, fallbackNote, fillCustomer, ruleCount, sendLink } from '../src/domain/text.js'
-import { backoffMs } from '../src/outbox.js'
+import { backoffMs, spread } from '../src/outbox.js'
 import { GoogleSheetsApi } from '../src/sheet/api.js'
 import { isOpen, readOrders, readStock } from '../src/sheet/read.js'
 import { HEADERS, mapHeaders, SAMPLE } from '../src/sheet/schema.js'
@@ -102,6 +102,17 @@ describe('allocation', () => {
   it('makes both short with 0 found', () => {
     const got = allocate([{ id: 1, need: 1 }, { id: 2, need: 2 }], 0)
     expect([got.get(1), got.get(2)]).toEqual([0, 0])
+  })
+})
+
+describe('spreading picked units over duplicate rows', () => {
+  it('fills each row up to its Qty and never past it', () => {
+    expect(spread([{ qty: 2, picked: 0 }, { qty: 2, picked: 1 }], 3)).toEqual([2, 1])
+    expect(spread([{ qty: 2, picked: 2 }, { qty: 2, picked: 2 }], 3)).toEqual([0, 0])
+    expect(spread([{ qty: 2, picked: 1 }], 2)).toEqual([1])
+  })
+  it('takes back from the last row first', () => {
+    expect(spread([{ qty: 2, picked: 2 }, { qty: 2, picked: 1 }], -2)).toEqual([-1, -1])
   })
 })
 

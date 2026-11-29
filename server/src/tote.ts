@@ -4,7 +4,7 @@ import type { DB } from './db.js'
 import { allocate, buildPlan, smartDefault } from './domain/plan.js'
 import { fillCustomer, firstName, sendLink, type NoteInput } from './domain/text.js'
 import { log } from './log.js'
-import { enqueue, newOp, nowText, type Job, type JobResult, type LogEntry, type OrderOp, type Outbox } from './outbox.js'
+import { enqueue, newOp, nowText, type Job, type JobResult, type LogEntry, type OrderOp, type Outbox, type PickTarget } from './outbox.js'
 import { randomUUID } from 'node:crypto'
 import { toSheetError, type SheetsApi } from './sheet/api.js'
 import { HeaderError, readOrders, readSettings, readStock, type Settings } from './sheet/read.js'
@@ -61,6 +61,7 @@ export class Tote {
     private finishWaitMs = 8000,
   ) {
     outbox.onDone = (job, result) => this.jobDone(job, result)
+    outbox.onFailed = (shopId, jobId, job) => this.jobFailed(shopId, jobId, job)
   }
 
   /**
@@ -68,12 +69,38 @@ export class Tote {
    * it found. The outbox calls this in the transaction that marks the job done.
    */
   private jobDone(job: Job, result: JobResult) {
+    // The Sheet now has the pick as this job left it: that's what a refused later change goes back to.
+    if (job.pick) this.db.prepare(`UPDATE picks SET confirmed = ? WHERE id = ?`).run(JSON.stringify(job.pick), job.pick.id)
     if (job.kind !== 'finish' || !job.sessionId || result.partial) return
     const row = this.db.prepare(`SELECT summary FROM sessions WHERE id = ?`).get(job.sessionId) as { summary: string | null } | undefined
     if (!row?.summary) return
     const summary = JSON.parse(row.summary) as Summary
     summary.reorder = reorderNames(result)
     this.db.prepare(`UPDATE sessions SET summary = ?, version = version + 1 WHERE id = ?`).run(JSON.stringify(summary), job.sessionId)
+  }
+
+  /**
+   * The Sheet refused a change to a pick (say, an undo that couldn't tell duplicate rows
+   * apart). The pick goes back to how the Sheet has it, its last landed state, so the lens
+   * shows that and a tap acts on it. Queued changes to the same pick assumed the refused one
+   * landed, so they're dropped. The outbox calls this in the transaction that marks the job failed.
+   */
+  private jobFailed(shopId: number, jobId: number, job: Job) {
+    const target = job.pick
+    if (!target) return
+    const later = this.db.prepare(`SELECT id, job FROM outbox WHERE shop_id = ? AND status = 'waiting' AND id > ?`).all(shopId, jobId) as { id: number; job: string }[]
+    const drop = this.db.prepare(`UPDATE outbox SET status = 'failed', last_error = ?, settled_at = ? WHERE id = ?`)
+    for (const r of later) {
+      if ((JSON.parse(r.job) as Job).pick?.id === target.id) drop.run(`dropped: it came after job ${jobId}, which the Sheet refused`, this.now(), r.id)
+    }
+    const row = this.db.prepare(`SELECT session_id, confirmed FROM picks WHERE id = ?`).get(target.id) as { session_id: number; confirmed: string | null } | undefined
+    if (!row) return
+    const c: PickTarget = row.confirmed ? JSON.parse(row.confirmed) : { id: target.id, status: 'open', op: null, found: null, lines: {} }
+    this.db.prepare(`UPDATE picks SET status = ?, last_op = ?, found = ? WHERE id = ?`).run(c.status, c.op, c.found, target.id)
+    const setLine = this.db.prepare(`UPDATE lines SET picked_now = ? WHERE id = ?`)
+    for (const l of this.db.prepare(`SELECT id FROM lines WHERE pick_id = ?`).all(target.id) as { id: number }[]) setLine.run(c.lines[String(l.id)] ?? 0, l.id)
+    this.bump(row.session_id)
+    log.warn('pick.restored', { shop: shopId, pick: target.id, job: jobId, status: c.status })
   }
 
   // ---------- shops ----------
@@ -106,7 +133,7 @@ export class Tote {
     let grids
     try {
       grids = await this.sheets().batchGet(shop.sheet_id, [
-        `${quoteTab(TABS.stock)}!A1:Z`, `${quoteTab(TABS.orders)}!A1:Z`, `${quoteTab(TABS.setup)}!A1:B`,
+        quoteTab(TABS.stock), quoteTab(TABS.orders), `${quoteTab(TABS.setup)}!A1:B`,
       ])
     } catch (err) {
       const e = toSheetError(err)
@@ -192,16 +219,24 @@ export class Tote {
 
   /** Reads the Sheet and builds the session, or resumes this device's open session. */
   async startSession(device: Device, key?: string): Promise<StateResponse> {
+    // Every answer that says "you have a session" or "nothing to pick" saves a receipt first, so
+    // a repeat of this tap answers the same and never starts a session the seller didn't ask for.
     if (this.receipt(device, key)) return this.state(device)
     const open = this.openSessionForShop(device.shopId)
     if (open) {
-      if (open.device_id === device.id) return this.state(device)
+      if (open.device_id === device.id) {
+        this.saveReceipt(device, key, open.id)
+        return this.state(device)
+      }
       const other = this.db.prepare(`SELECT last_seen_at FROM devices WHERE id = ?`).get(open.device_id) as { last_seen_at: number | null } | undefined
       if (other?.last_seen_at && this.now() - other.last_seen_at < STALE_DEVICE_MS) {
         throw new ToteError(409, 'busy', 'Someone else is picking from this Sheet')
       }
       // The other device went quiet: this one takes the session over.
-      this.db.prepare(`UPDATE sessions SET device_id = ?, version = version + 1 WHERE id = ?`).run(device.id, open.id)
+      this.db.transaction(() => {
+        this.db.prepare(`UPDATE sessions SET device_id = ?, version = version + 1 WHERE id = ?`).run(device.id, open.id)
+        this.saveReceipt(device, key, open.id)
+      })()
       log.info('session.takeover', { shop: device.shopId, session: open.id, device: device.id })
       return this.state(device)
     }
@@ -217,6 +252,7 @@ export class Tote {
     if (!plan.orders.length) {
       // Nothing to pick: the ready screen says so and offers to check again.
       this.previewCache.set(device.shopId, { at: this.now(), preview: { orders: 0, units: 0, picks: 0, oldest: null } })
+      this.saveReceipt(device, key, null)
       return this.state(device)
     }
 
@@ -297,7 +333,11 @@ export class Tote {
     if (session.phase !== 'picking') throw new ToteError(409, 'not_picking')
     if (pick.status === 'short') throw new ToteError(409, 'short', 'Hold to change the count')
     const target = to ?? (pick.status === 'picked' ? 'open' : 'picked')
-    if (target === pick.status) return this.state(device)
+    if (target === pick.status) {
+      // Already so: nothing to change, but a repeat of this tap must not act after a later one.
+      this.saveReceipt(device, key, session.id)
+      return this.state(device)
+    }
 
     const lines = this.pickLines(pick.id)
     const orderList = lines.map(l => `${l.order_no} x${l.qty - l.picked_before}`).join(', ')
@@ -324,6 +364,7 @@ export class Tote {
       const job: Job = {
         op, sessionId: session.id, kind: entry.event, time: nowText(new Date(this.now())), orders, log: [entry],
         ...(pick.known ? { stock: [picking ? { sku: pick.sku, delta: -units } : undoOf ? { sku: pick.sku, undoOf } : { sku: pick.sku, delta: units }] } : {}),
+        pick: { id: pick.id, status: target, op: picking ? op : null, found: null, lines: Object.fromEntries(lines.map(l => [String(l.id), picking ? l.qty - l.picked_before : 0])) },
       }
       this.db.prepare(`UPDATE picks SET status = ?, last_op = ? WHERE id = ?`).run(target, picking ? op : null, pick.id)
       this.bump(session.id)
@@ -362,6 +403,7 @@ export class Tote {
         if (got !== l.picked_now) job.orders!.push({ orderNo: l.order_no, sku: l.sku, add: got - l.picked_now })
       }
       if (pick.known) job.stock = [{ sku: pick.sku, set: 0 }]
+      job.pick = { id: pick.id, status: 'short', op: null, found: n, lines: Object.fromEntries(lines.map(l => [String(l.id), alloc.get(l.id) ?? 0])) }
       job.log.push({
         event: 'short', sku: pick.sku,
         order: lines.map(l => `${l.order_no} ${alloc.get(l.id) ?? 0}/${l.qty - l.picked_before}`).join(', '),

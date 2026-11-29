@@ -474,9 +474,18 @@ export class App {
     this.enqueue({
       label: 'pack',
       run: () => this.api.pack(sessionId, key),
-      done: () => {
+      done: res => {
         if (this.nav !== nav) return
         this.flash = null
+        // The answer says where the server is. A late repeat can come back for a newer session
+        // still picking (say, one started since): stay with that, and don't open packing on it.
+        const s = stateOf(res)
+        if (!s || s.sessionId !== sessionId || s.phase !== 'packing') {
+          log(`pack answered session ${s?.sessionId ?? 'none'} in ${s?.phase ?? 'unknown'}: not packing ${sessionId}`)
+          void this.pollOnce()
+          this.render()
+          return
+        }
         this.packCursor = this.nextUnhandled(-1)
         this.packPage = 0
         this.go({ kind: 'packing' })

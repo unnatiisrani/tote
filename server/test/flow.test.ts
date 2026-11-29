@@ -395,6 +395,49 @@ describe('a packing session against the Sheet', () => {
     expect(onHand(w, 'MUG-BLU')).toBe(0)
   })
 
+  it('saves the answer of a tap that finds the pick already so: a repeat after a later undo changes nothing', async () => {
+    await w.tote.startSession(w.device)
+    const jute = pickBySku(w, 'BAG-JUT')
+    w.tote.togglePick(w.device, jute.id, 'picked', 'tap-1')
+    await drain(w)
+    w.tote.togglePick(w.device, jute.id, 'picked', 'tap-2') // already picked: nothing to change
+    w.tote.togglePick(w.device, jute.id, 'open', 'tap-3') // the seller undoes it
+    await drain(w)
+    expect(onHand(w, 'BAG-JUT')).toBe(4)
+    // tap-2's answer never reached the lens (the server stopped first), so the lens sends it again.
+    w.tote.togglePick(w.device, jute.id, 'picked', 'tap-2')
+    await drain(w)
+    expect(onHand(w, 'BAG-JUT')).toBe(4)
+    expect(pickBySku(w, 'BAG-JUT').status).toBe('open')
+  })
+
+  it('saves the answer of a Start that took over or resumed a session: a repeat after Finish starts nothing', async () => {
+    const other = w.pairing.authenticate(w.pairing.pairDirect(1))!
+    const first = await w.tote.startSession(w.device, 'start-a')
+    w.clock.t += 11 * 60 * 1000 // the first device went quiet
+    const took = await w.tote.startSession(other, 'start-b') // takes the session over
+    expect(took.sessionId).toBe(first.sessionId)
+    const resumed = await w.tote.startSession(other, 'start-c') // its own session: resumes it
+    expect(resumed.sessionId).toBe(first.sessionId)
+    w.db.prepare(`UPDATE sessions SET phase = 'done'`).run() // the seller finishes
+    w.sheets.tab(TABS.orders).push(['2026-11-29', '#1047', 'Ravi Kumar', 'ravi@example.com', 'MUG-WHT', 1, '', '', ''])
+    // Both answers were lost and the lens sends them again: neither opens a session.
+    await w.tote.startSession(other, 'start-b')
+    await w.tote.startSession(other, 'start-c')
+    expect((w.db.prepare(`SELECT COUNT(*) n FROM sessions`).get() as { n: number }).n).toBe(1)
+    expect(w.tote.state(other).sessionId).toBeNull()
+  })
+
+  it('saves the answer of a Start that found nothing to pick: a repeat after an order arrives starts nothing', async () => {
+    const g = w.sheets.tab(TABS.orders)
+    const st = w.sheets.col(TABS.orders, 'Status')
+    for (const r of g.slice(1)) r[st] = 'Shipped'
+    expect((await w.tote.startSession(w.device, 'start-1')).sessionId).toBeNull()
+    g.push(['2026-11-29', '#1047', 'Ravi Kumar', 'ravi@example.com', 'MUG-WHT', 1, '', '', ''])
+    await w.tote.startSession(w.device, 'start-1')
+    expect((w.db.prepare(`SELECT COUNT(*) n FROM sessions`).get() as { n: number }).n).toBe(0)
+  })
+
   it('gives a second device a 409 while the first is picking', async () => {
     await w.tote.startSession(w.device)
     const other = w.pairing.authenticate(w.pairing.pairDirect(1))!
@@ -567,6 +610,87 @@ describe('Sheet writes land exactly once, on the right rows', () => {
     expect(onHand(w, 'MUG-WHT')).toBe(9)
   })
 
+  /** Two #1045 White mug lines (Qty 2; Picked blank and 1) that differ only in `col`. */
+  function twinWhite(col: number, a: string, b: string) {
+    const g = w.sheets.tab(TABS.orders)
+    const o = w.sheets.col(TABS.orders, 'Order'), sk = w.sheets.col(TABS.orders, 'SKU'), pk = w.sheets.col(TABS.orders, 'Picked')
+    const line = g.find(r => r[o] === '#1045' && r[sk] === 'MUG-WHT')!
+    while (line.length <= col) line.push('')
+    line[col] = a
+    const twin = [...line]
+    twin[pk] = 1
+    twin[col] = b
+    g.push(twin)
+    return () => Object.fromEntries(w.sheets.rows(TABS.orders).filter(r => r[o] === '#1045' && r[sk] === 'MUG-WHT').map(r => [String(r[col]), r[pk]]))
+  }
+  const sortOrders = () => {
+    const [header, ...rows] = w.sheets.tab(TABS.orders)
+    w.sheets.tabs.set(TABS.orders, [header, ...rows.reverse()])
+  }
+
+  it('keeps a pick picked when its undo is refused, so the next tap is the undo again and never a second pick', async () => {
+    const byNote = twinWhite(w.sheets.col(TABS.orders, 'Note'), 'Gift wrap', 'Ship to office')
+    await w.tote.startSession(w.device)
+    const white = pickBySku(w, 'MUG-WHT')
+    w.tote.togglePick(w.device, white.id)
+    await drain(w)
+    expect(onHand(w, 'MUG-WHT')).toBe(9)
+    sortOrders()
+    w.tote.togglePick(w.device, white.id) // undo: refused, the rows can't be told apart
+    expect(await w.outbox.runOnce(1)).toBe('failed')
+    expect(pickBySku(w, 'MUG-WHT').status).toBe('picked') // the lens shows what the Sheet has
+    w.tote.togglePick(w.device, white.id) // the next tap
+    await drain(w)
+    expect(onHand(w, 'MUG-WHT')).toBe(9)
+    expect(byNote()).toEqual({ 'Gift wrap': 2, 'Ship to office': 2 })
+    expect(pickBySku(w, 'MUG-WHT').status).toBe('picked')
+  })
+
+  it('drops a tap queued behind a refused undo, and never puts Picked past Qty', async () => {
+    await w.tote.startSession(w.device)
+    const jute = pickBySku(w, 'BAG-JUT')
+    w.tote.togglePick(w.device, jute.id)
+    await drain(w)
+    // The seller edits #1044's Picked by hand, so the undo can't find the row as the pick left it.
+    w.sheets.tab(TABS.orders).find(r => r[1] === '#1044' && r[4] === 'BAG-JUT')![w.sheets.col(TABS.orders, 'Picked')] = 1
+    w.tote.togglePick(w.device, jute.id) // undo
+    w.tote.togglePick(w.device, jute.id) // and another tap before the undo was written
+    expect(await w.outbox.runOnce(1)).toBe('failed')
+    expect(await w.outbox.runOnce(1)).toBe('empty') // that tap assumed the undo landed
+    expect(onHand(w, 'BAG-JUT')).toBe(1)
+    expect(w.sheets.orderCell('#1044', 'BAG-JUT', 'Picked')).toBe(1)
+    expect(pickBySku(w, 'BAG-JUT').status).toBe('picked')
+  })
+
+  it('stops an undo when duplicate rows differ only in the case of a reference', async () => {
+    const byNote = twinWhite(w.sheets.col(TABS.orders, 'Note'), 'Ref AbC7', 'Ref aBc7')
+    await w.tote.startSession(w.device)
+    const white = pickBySku(w, 'MUG-WHT')
+    w.tote.togglePick(w.device, white.id)
+    await drain(w)
+    expect(byNote()).toEqual({ 'Ref AbC7': 2, 'Ref aBc7': 2 })
+    sortOrders()
+    w.tote.togglePick(w.device, white.id)
+    expect(await w.outbox.runOnce(1)).toBe('failed')
+    expect(w.outbox.notice(1)).toBe('Sheet changed: #1045 duplicate rows')
+    expect(byNote()).toEqual({ 'Ref AbC7': 2, 'Ref aBc7': 2 })
+  })
+
+  it('tells duplicate rows apart by a seller column past Z, and undoes each one right after a sort', async () => {
+    w.sheets.tab(TABS.orders)[0][26] = 'Ref' // column AA
+    const byRef = twinWhite(26, 'R-1', 'R-2')
+    await w.tote.startSession(w.device)
+    const white = pickBySku(w, 'MUG-WHT')
+    w.tote.togglePick(w.device, white.id)
+    await drain(w)
+    expect(byRef()).toEqual({ 'R-1': 2, 'R-2': 2 })
+    sortOrders()
+    w.tote.togglePick(w.device, white.id)
+    await drain(w)
+    expect(byRef()).toEqual({ 'R-1': '', 'R-2': 1 })
+    expect(onHand(w, 'MUG-WHT')).toBe(12)
+  })
+
   it('shows the Reorder list the Sheet got at Finish, even if saving it to the session never happened', async () => {
     await w.tote.startSession(w.device)
     for (const p of w.tote.state(w.device).picks) {
@@ -655,6 +779,27 @@ describe('upgrading from an older database', () => {
     expect(w.outbox.notice(1)).toBe('Sheet changed: check the Log')
   })
 
+  it('holds a queued undo behind a held pick, and runs the jobs that are independent of it', async () => {
+    // Neither was sent. The pick is held, since the older version may have sent it; its undo depends on it.
+    const oldUndo = {
+      sessionId: 1, kind: 'unpick',
+      stock: [{ sku: 'BAG-JUT', delta: 3 }],
+      orders: [{ orderNo: '#1044', sku: 'BAG-JUT', picked: '' }, { orderNo: '#1046', sku: 'BAG-JUT', picked: '' }],
+      log: [{ time: '2026-11-29 18:00:02', event: 'unpick', sku: 'BAG-JUT', order: '#1044 x2, #1046 x1', change: '+3', detail: 'Jute tote bag', stockSku: 'BAG-JUT' }],
+    }
+    queueOld(oldPick)
+    queueOld(oldUndo)
+    queueOld(oldWhite)
+    w.outbox.adoptLegacyJobs()
+    await drain(w)
+    expect(onHand(w, 'BAG-JUT')).toBe(4)
+    expect(w.sheets.orderCell('#1044', 'BAG-JUT', 'Picked')).toBe('')
+    const logs = w.sheets.rows(TABS.log)
+    expect(logs.map(r => r[2])).toEqual(['check', 'check', 'pick'])
+    expect(String(logs[1][8])).toContain('"unpick BAG-JUT +3 #1044 x2, #1046 x1" came after a change that needs checking')
+    expect(onHand(w, 'MUG-WHT')).toBe(11)
+  })
+
   it('never writes twice the Log rows of a half-done job whose append may have landed', async () => {
     // Its cell changes landed and were saved; its Log append landed too, but the server stopped before saving that.
     setOnHand('BAG-JUT', 1)
@@ -736,11 +881,34 @@ describe('upgrading from an older database', () => {
     expect(w.outbox.notice(1)).toBe('Sheet changed: check the Log')
   })
 
-  it('runs the first job of the older version when the Log shows it never landed, and recovers one that did', async () => {
+  it('holds the undo of a pick held for a check when the Log had no Op column, writing no false Log row', async () => {
+    const log = w.sheets.tab(TABS.log)
+    log[0] = log[0].slice(0, 9)
+    setOnHand('BAG-JUT', 1)
+    w.sheets.tab(TABS.orders).find(r => r[1] === '#1044' && r[4] === 'BAG-JUT')![w.sheets.col(TABS.orders, 'Picked')] = 2
+    log.push(['2026-11-29 18:00:00', 'S1', 'pick', 'BAG-JUT', '#1044 x2', '-2', 3, 1, ''])
+    queueReceipt(receiptJob('aaaaaaaaaaaa', 'BAG-JUT', 2, '#1044'), 1)
+    const undo = {
+      v: 2, op: 'eeeeeeeeeeee', sessionId: 1, kind: 'unpick', time: '2026-11-29 18:00:03',
+      stock: [{ sku: 'BAG-JUT', undoOf: 'aaaaaaaaaaaa' }],
+      orders: [{ orderNo: '#1044', sku: 'BAG-JUT', undoOf: 'aaaaaaaaaaaa' }],
+      log: [{ event: 'unpick', sku: 'BAG-JUT', order: '#1044 x2', change: '+2', detail: '', stockSku: 'BAG-JUT' }],
+    }
+    queueReceipt(undo)
+    w.outbox.adoptLegacyJobs()
+    await drain(w)
+    expect(onHand(w, 'BAG-JUT')).toBe(1)
+    expect(w.sheets.orderCell('#1044', 'BAG-JUT', 'Picked')).toBe(2)
+    expect(w.sheets.rows(TABS.log).map(r => r[2])).toEqual(['pick', 'check', 'check'])
+  })
+
+  it('holds the first job of the older version even when the Log shows no receipt, since it can still land, and recovers one that did', async () => {
     queueReceipt(receiptJob('cccccccccccc', 'BAG-JUT', 2, '#1044'), 1)
     w.outbox.adoptLegacyJobs()
     await drain(w)
-    expect(onHand(w, 'BAG-JUT')).toBe(2) // no receipt in a Log with an Op column: it never landed
+    expect(onHand(w, 'BAG-JUT')).toBe(4) // no receipt proves nothing: the older build may have sent it
+    expect(w.sheets.rows(TABS.log).map(r => r[2])).toEqual(['check'])
+    expect(w.outbox.notice(1)).toBe('Sheet changed: check the Log')
     const v = world()
     v.sheets.tab(TABS.log).push(['2026-11-29 18:00:00', 'S1', 'pick', 'BAG-JUT', '#1044 x2', '-2', 4, 2, '', 'dddddddddddd'])
     const g = v.sheets.tab(TABS.stock)

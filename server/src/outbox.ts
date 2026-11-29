@@ -53,7 +53,18 @@ export interface Job {
   reorder?: { sku: string; item: string }[]
   /** Rows carried over from a job an older version left half done, keyed by header names. */
   rows?: { tab: 'log' | 'messages' | 'reorder'; values: Record<string, Cell> }[]
+  /** The pick this job changes, as it stands once the job lands. */
+  pick?: PickTarget
+  /** A check that replaced a job: the SKUs and orders it was about. */
+  held?: { skus: string[]; orders: string[] }
 }
+
+/**
+ * A pick as a job leaves it: its status, the op an undo would reverse, the shelf count of a
+ * short, and each line's units (by line id). Saved as the pick's confirmed state when the job
+ * lands, and put back when a later change to the pick is refused.
+ */
+export interface PickTarget { id: number; status: string; op: string | null; found: number | null; lines: Record<string, number> }
 
 /** One order row a job changed: which row (by what it says, not where it is) and its Picked before and after. */
 export interface RowChange { fp: string; before: number; after: number }
@@ -139,14 +150,17 @@ export function rowFor(header: Cell[], canonical: string[], values: Record<strin
   return row
 }
 
-/** Spreads units over rows: adding fills each row up to its Qty in row order; taking back empties from the last row. */
+/**
+ * Spreads units over rows: adding fills each row up to its Qty in row order, and never past
+ * it (the caller checks that all of them fit); taking back empties from the last row.
+ */
 export function spread(rows: { qty: number; picked: number }[], amount: number): number[] {
   const incs = rows.map(() => 0)
   if (!rows.length || amount === 0) return incs
   let left = Math.abs(amount)
   if (amount > 0) {
     rows.forEach((r, i) => {
-      const take = i === rows.length - 1 ? left : Math.min(left, Math.max(0, r.qty - r.picked))
+      const take = Math.min(left, Math.max(0, r.qty - r.picked))
       incs[i] = take
       left -= take
     })
@@ -219,8 +233,12 @@ export function planWrites(job: Job, view: SheetView, sessionLabel: string, ref:
       if (!matches.length) throw new KeyMissing(`Sheet changed: ${op.orderNo} not found`)
       const pk = pickedKey(op.orderNo, op.sku)
       let incs: number[] | null = null
-      if (op.add !== undefined) incs = spread(matches, op.add)
-      else if (op.undoOf) {
+      if (op.add !== undefined) {
+        incs = spread(matches, op.add)
+        // Picked never goes past Qty. If the units don't fit, the Sheet moved on (say, an undo
+        // was refused and the rows still hold the pick): write nothing rather than over-pick.
+        if (op.add > 0 && incs.reduce((a, b) => a + b, 0) < op.add) throw new KeyMissing(`Sheet changed: ${op.orderNo} already picked`)
+      } else if (op.undoOf) {
         const r = ref(op.undoOf)
         const done = r?.result?.picked[pk]
         if (done && done.length && typeof done[0] === 'object') {
@@ -362,6 +380,8 @@ export class Outbox {
   onChange: (shopId: number) => void = () => {}
   /** Called with each job's result once it is done. */
   onDone: (job: Job, result: JobResult) => void = () => {}
+  /** Called when a job fails for good, in the transaction that marks it failed. */
+  onFailed: (shopId: number, jobId: number, job: Job) => void = () => {}
 
   constructor(private db: DB, private sheets: () => SheetsApi, private now = () => Date.now()) {}
 
@@ -477,7 +497,18 @@ export class Outbox {
       const e = err instanceof KeyMissing ? err : toSheetError(err)
       if (e instanceof KeyMissing || (e instanceof SheetError && !e.retryable)) {
         const text = e instanceof KeyMissing ? e.message : 'Sheet changed: check the tabs'
-        this.db.prepare(`UPDATE outbox SET status = 'failed', tries = tries + 1, last_error = ?, settled_at = ? WHERE id = ?`).run(`${e.message}`.slice(0, 500), this.now(), row.id)
+        const fail = this.db.prepare(`UPDATE outbox SET status = 'failed', tries = tries + 1, last_error = ?, settled_at = ? WHERE id = ?`)
+        try {
+          // What the refusal changes in the session (the pick goes back to how the Sheet has
+          // it, and queued changes that assumed otherwise are dropped) is saved with it.
+          this.db.transaction(() => {
+            fail.run(`${e.message}`.slice(0, 500), this.now(), row.id)
+            this.onFailed(shopId, row.id, job)
+          })()
+        } catch (err2) {
+          log.error('job.onFailed', { ...fields, error: String(err2) })
+          fail.run(`${e.message}`.slice(0, 500), this.now(), row.id)
+        }
         this.setNotice(shopId, text, 30000)
         log.warn('job.failed', { ...fields, error: e.message, ms: this.now() - started })
         this.onChange(shopId)
@@ -519,19 +550,21 @@ export class Outbox {
     const ranges = [`${quoteTab(TABS.log)}!${triedUnfenced ? 'A1:Z' : 'A1:Z1'}`]
     if (needMessages) ranges.push(`${quoteTab(TABS.messages)}!A1:Z1`)
     if (needReorder) ranges.push(`${quoteTab(TABS.reorder)}!A1:Z1`)
-    if (needStock) ranges.push(`${quoteTab(TABS.stock)}!A1:Z`)
-    if (needOrders) ranges.push(`${quoteTab(TABS.orders)}!A1:Z`)
+    // Stock and Orders whole, every column: a seller's column past Z can tell two rows apart.
+    if (needStock) ranges.push(quoteTab(TABS.stock))
+    if (needOrders) ranges.push(quoteTab(TABS.orders))
     const grids = await api.batchGet(row.sheet_id, ranges)
     const logGrid = grids.shift() ?? []
     if (triedUnfenced) {
       const receipt = findReceipt(job, logGrid)
       if (receipt) return receipt
-      // Without an Op column the old write left no receipt, so the Log can't tell whether it
-      // landed. Hold it for the seller to check instead of risking it twice.
-      if (mapHeaders(logGrid[0] ?? [], HEADERS.log)['Op'] === undefined) {
-        job = this.holdForCheck(row, job)
-        row = { ...row, ...(this.db.prepare(`SELECT fence, attempts, plans FROM outbox WHERE id = ?`).get(row.id) as Pick<QueueRow, 'fence' | 'attempts' | 'plans'>) }
-      }
+      // No receipt proves nothing: the older build may have sent this write without a fence,
+      // and it can still land (and with no Op column it would leave no receipt at all). Hold
+      // it for the seller to check instead of risking it twice, and with it every queued
+      // change that depends on how it turned out.
+      job = this.holdForCheck(row, job)
+      this.holdDependents(row.shop_id, row.id, JSON.parse(row.job) as Job)
+      row = { ...row, ...(this.db.prepare(`SELECT fence, attempts, plans FROM outbox WHERE id = ?`).get(row.id) as Pick<QueueRow, 'fence' | 'attempts' | 'plans'>) }
     }
     const view: SheetView = {
       logHeader: logGrid[0] ?? [],
@@ -585,17 +618,36 @@ export class Outbox {
    * Replaces a job whose outcome can't be known with a Log row asking the seller to check it,
    * and shows a notice. It keeps its place in the queue, and nothing of it is written again.
    */
-  private holdForCheck(row: QueueRow, job: Job): Job {
+  private holdForCheck(row: Pick<QueueRow, 'id' | 'shop_id'>, job: Job, detail?: string): Job {
     const what = describeJob(job)
+    const t = touches(job)
     const check: Job = {
       v: JOB_VERSION, op: newOp(), sessionId: job.sessionId, kind: 'check', time: nowText(new Date(this.now())),
-      log: [{ event: 'check', sku: '', order: '', change: '', detail: `Not written: an older Tote may or may not have applied "${what}". Check it by hand.` }],
+      log: [{ event: 'check', sku: '', order: '', change: '', detail: detail ?? `Not written: an older Tote may or may not have applied "${what}". Check it by hand.` }],
+      held: { skus: [...t.skus], orders: [...t.orders] },
     }
     this.db.prepare(`UPDATE outbox SET op = ?, job = ?, fence = ?, attempts = 0, plans = NULL, last_error = ? WHERE id = ?`)
       .run(check.op, JSON.stringify(check), newFence(), `held: ${what}`.slice(0, 500), row.id)
     this.setNotice(row.shop_id, 'Sheet changed: check the Log', 30 * 60000)
     log.warn('job.held', { job: row.id, shop: row.shop_id, what })
     return check
+  }
+
+  /**
+   * Holds the shop's queued jobs after `afterId` whose outcome depends on a held one: those
+   * that touch one of its SKUs or orders, or one of a job held this way. The rest run.
+   */
+  private holdDependents(shopId: number, afterId: number, first: Job) {
+    const uncertain = touches(first)
+    const later = this.db.prepare(`SELECT id, shop_id, job FROM outbox WHERE shop_id = ? AND status = 'waiting' AND id > ? ORDER BY id`)
+      .all(shopId, afterId) as { id: number; shop_id: number; job: string }[]
+    for (const r of later) {
+      const job = JSON.parse(r.job) as Job
+      const t = touches(job)
+      if (!overlaps(uncertain, t)) continue
+      addTouches(uncertain, t)
+      this.holdForCheck(r, job, dependentText(describeJob(job)))
+    }
   }
 
   /**
@@ -630,12 +682,14 @@ export class Outbox {
    * (its reply lost, or the server stopped before it saved that it had). Every later one provably
    * wasn't, and runs as it was meant to. The first one never runs on a guess:
    * - from the version with receipts but no fences: it keeps no fence, and execute() looks for its
-   *   receipt in the Log, runs it only if the Log's Op column shows it never landed, and holds it
-   *   for a check if there is no Op column to tell;
+   *   receipt in the Log. Found, the job is done. Not found proves nothing, since the older build
+   *   may have sent the write and it can still land: the job is held for a check;
    * - from the version before receipts: changes it saved as landed stay, and rows for the tabs
    *   after the one it was on go out. Anything it may or may not have written (its cell changes
    *   before that was saved, or the tab it was appending to) is held: a Log row names it for the
    *   seller to check by hand, and the lens shows a notice. A missing checkpoint proves nothing.
+   * A held job's queued successors that touch the same SKUs or orders are held with it, since
+   * what they'd write depends on how it turned out. Independent ones run.
    */
   adoptLegacyJobs(): number {
     const firsts = new Set((this.db.prepare(`SELECT MIN(id) id FROM outbox WHERE status = 'waiting' GROUP BY shop_id`).all() as { id: number }[]).map(r => r.id))
@@ -645,13 +699,24 @@ export class Outbox {
     }
     const rows = this.db.prepare(`SELECT id, shop_id, session_id, tries, job FROM outbox WHERE status = 'waiting' AND op IS NULL ORDER BY id`).all() as
       { id: number; shop_id: number; session_id: number | null; tries: number; job: string }[]
+    // Per shop, what the held jobs touch: a later job that touches it too depends on how the
+    // held one turned out, so it is held as well. null: a held job was unreadable, so all are.
+    const uncertain = new Map<number, Touches | null>()
     for (const r of rows) {
       let old: LegacyJob | null = null
       try { old = JSON.parse(r.job) as LegacyJob } catch { /* unreadable: checked by hand */ }
       const what = describeLegacy(old ?? {})
-      const how: LegacyPlan = !old ? 'check' : old.progress?.updated ? 'carry' : firsts.has(r.id) ? 'check' : 'run'
+      const t = old ? legacyTouches(old) : null
+      const u = uncertain.get(r.shop_id)
+      const dependent = !firsts.has(r.id) && !!old && !old.progress?.updated && (u === null || (!!u && !!t && overlaps(u, t)))
+      const how: LegacyPlan = !old ? 'check' : old.progress?.updated ? 'carry' : firsts.has(r.id) || dependent ? 'check' : 'run'
+      if (how === 'check') {
+        if (!t || u === null) uncertain.set(r.shop_id, null)
+        else uncertain.set(r.shop_id, addTouches(u ?? { skus: new Set(), orders: new Set() }, t))
+      }
       const op = newOp()
-      const job: Job = { ...legacyJob(old, how, r.session_id, nowText(new Date(this.now())), what), v: JOB_VERSION, op }
+      const job: Job = { ...legacyJob(old, how, r.session_id, nowText(new Date(this.now())), what, dependent), v: JOB_VERSION, op }
+      if (how === 'check' && t) job.held = { skus: [...t.skus], orders: [...t.orders] }
       const held = job.log.some(e => e.event === 'check')
       this.db.prepare(`UPDATE outbox SET op = ?, job = ?, fence = ?, attempts = 0, plans = NULL, tries = 0, next_try_at = ?, last_error = ? WHERE id = ?`)
         .run(op, JSON.stringify(job), newFence(), this.now(), `from an older version (${how}${held ? ', held' : ''}): ${what}`.slice(0, 500), r.id)
@@ -683,7 +748,7 @@ type LegacyPlan = 'run' | 'carry' | 'check'
 const keyed = (canonical: string[], row: Cell[]) => Object.fromEntries(canonical.map((h, i) => [h, row[i] ?? '']))
 
 /** The current-format job for an older one (see adoptLegacyJobs). */
-function legacyJob(old: LegacyJob | null, how: LegacyPlan, sessionId: number | null, now: string, what: string): Omit<Job, 'op'> {
+function legacyJob(old: LegacyJob | null, how: LegacyPlan, sessionId: number | null, now: string, what: string, dependent = false): Omit<Job, 'op'> {
   if (old && how === 'run') {
     return {
       sessionId, kind: old.kind ?? 'legacy', time: old.log?.[0]?.time ?? now,
@@ -721,8 +786,42 @@ function legacyJob(old: LegacyJob | null, how: LegacyPlan, sessionId: number | n
   }
   return {
     sessionId, kind: 'check', time: now,
-    log: [{ event: 'check', sku: '', order: '', change: '', detail: `Not written: an older Tote may or may not have applied "${what}". Check it by hand.` }],
+    log: [{ event: 'check', sku: '', order: '', change: '', detail: dependent ? dependentText(what) : `Not written: an older Tote may or may not have applied "${what}". Check it by hand.` }],
   }
+}
+
+const dependentText = (what: string) =>
+  `Not written: "${what}" came after a change that needs checking. Check the Sheet, then redo it by hand if it's still needed.`
+
+/** The SKUs (by key) and orders (normalised) a job reads or writes. */
+interface Touches { skus: Set<string>; orders: Set<string> }
+
+function touches(job: Job): Touches {
+  const t: Touches = { skus: new Set(), orders: new Set() }
+  for (const s of job.stock ?? []) t.skus.add(skuKey(s.sku))
+  for (const o of job.orders ?? []) { t.skus.add(skuKey(o.sku)); t.orders.add(norm(o.orderNo)) }
+  for (const r of job.reorder ?? []) t.skus.add(skuKey(r.sku))
+  for (const e of job.log) if (e.sku) t.skus.add(skuKey(e.sku))
+  for (const k of job.held?.skus ?? []) t.skus.add(k)
+  for (const o of job.held?.orders ?? []) t.orders.add(o)
+  return t
+}
+
+function legacyTouches(old: LegacyJob): Touches {
+  const t: Touches = { skus: new Set(), orders: new Set() }
+  for (const s of old.stock ?? []) t.skus.add(skuKey(s.sku))
+  for (const o of old.orders ?? []) { t.skus.add(skuKey(o.sku)); t.orders.add(norm(o.orderNo)) }
+  for (const r of old.reorder ?? []) t.skus.add(skuKey(r.sku))
+  for (const e of old.log ?? []) if (e.sku) t.skus.add(skuKey(e.sku))
+  return t
+}
+
+const overlaps = (a: Touches, b: Touches) => [...b.skus].some(k => a.skus.has(k)) || [...b.orders].some(o => a.orders.has(o))
+
+function addTouches(a: Touches, b: Touches): Touches {
+  for (const k of b.skus) a.skus.add(k)
+  for (const o of b.orders) a.orders.add(o)
+  return a
 }
 
 function describeJob(job: Job): string {

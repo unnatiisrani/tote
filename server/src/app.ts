@@ -215,7 +215,11 @@ export function createApp(deps: AppDeps) {
   })
   // Start packing and Finish name their session, so a late repeat can't act on a newer one.
   const sessionParam = async (c: Context<Env>) => {
-    const id = Number((await jsonBody(c)).sessionId)
+    const body = await jsonBody(c)
+    // Glasses builds before this rule send no session. Acting for them could hit a later
+    // session, so they're told to update (the server and the glasses app update together).
+    if (body.sessionId === undefined) throw new ToteError(400, 'update_required', 'Update Tote, then reopen it')
+    const id = Number(body.sessionId)
     if (!Number.isInteger(id)) throw new ToteError(400, 'bad_session')
     return id
   }

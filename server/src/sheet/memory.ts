@@ -9,11 +9,12 @@ function colIndex(letters: string): number {
 }
 
 function parseRange(range: string) {
-  const m = /^'((?:[^']|'')+)'!([A-Z]+)(\d+)?(?::([A-Z]+)(\d+)?)?$/.exec(range)
+  // 'Tab'!A1:Z, 'Tab'!A1:B2, or just 'Tab' for the whole tab.
+  const m = /^'((?:[^']|'')+)'(?:!([A-Z]+)(\d+)?(?::([A-Z]+)(\d+)?)?)?$/.exec(range)
   if (!m) throw new Error(`fake: bad range ${range}`)
   return {
     tab: m[1].replace(/''/g, "'"),
-    c0: colIndex(m[2]),
+    c0: m[2] ? colIndex(m[2]) : 0,
     r0: m[3] ? Number(m[3]) : 1,
     c1: m[4] ? colIndex(m[4]) : null,
     r1: m[5] ? Number(m[5]) : null,

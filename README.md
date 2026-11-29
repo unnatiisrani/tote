@@ -6,6 +6,18 @@ Built from scratch on Nov 29; nothing existed before Nov 23.
 
 **Demo video:** _link added after recording_ · **Track:** AI Assistants & Work · **Licence:** MIT
 
+## Try it
+
+A hosted copy runs in demo mode at **https://tote-245606453298.us-central1.run.app**. Each pair of glasses that opens it gets its own copy of the sample shop, so you don't need a Google account.
+
+- **In the Even Hub simulator** (Node 20 or later): `npx @evenrealities/evenhub-simulator@0.9.5 https://tote-245606453298.us-central1.run.app/app/`
+- **On G2 glasses:** in the Even app's developer mode, scan this code or load `https://tote-245606453298.us-central1.run.app/app/`.
+- **Watch the Sheet:** the top line on the glasses says `TOTE · Demo shop XXXX`. Open that shop from the [start page](https://tote-245606453298.us-central1.run.app) to watch its tabs change as you pick, pack and approve notes.
+
+![QR code for the hosted Tote app](docs/try-qr.png)
+
+Demo shops live in memory and vanish when the server restarts; the glasses then pair again by themselves. Claude calls are capped at 120 an hour and 600 a day. Past the cap, notes use the built-in fallback text and spoken counts aren't understood, so scroll to set the count instead. Like the rest of Tote, the hosted demo was tested only in the simulator.
+
 ## What it does
 
 Tote is for small online sellers who run their shop from a Google Sheet. At packing time it reads every open order and turns them into one pick list, sorted the way you walk your shelves. At each shelf the glasses show what to take and which orders it's for, and one tap marks it picked and lowers the stock in your Sheet. When a shelf has fewer than the Sheet says, hold and say "only two". Tote gives what's there to the oldest orders, corrects the stock, and Claude drafts a note to each customer left short. Then you pack box by box, approve each note with one tap, and send it yourself from your phone with the WhatsApp or email link Tote leaves in the Sheet.
@@ -143,6 +155,20 @@ Without `SHEET_ID`, the glasses show a 6-character code and the setup URL. Open 
 cd server && SHEETS_MEMORY=1 SHEET_ID=memory DATABASE_PATH=/tmp/tote-dev.db npm start
 ```
 
+### Hosting the demo
+
+`DEMO_MODE=1` gives each paired device its own in-memory sample shop, with no Google account or service account on the server. The server then also serves the glasses app from `STATIC_DIR` at `/app/`, a start page at `/`, and a live view of each demo shop's tabs at `/demo/<code>`. The `Dockerfile` builds that image, with whisper.cpp and its `base.en` model inside for speech. It copies `glasses/dist`, so build the glasses app for the server's HTTPS origin first; that origin must also be in `glasses/app.json`'s network whitelist. This is how the hosted copy runs on Cloud Run:
+
+```sh
+cd glasses && VITE_SERVER_URL=https://<service-url> npm run pack
+cd .. && gcloud builds submit --tag <region>-docker.pkg.dev/<project>/<repo>/server:<tag>
+gcloud run deploy tote --image <region>-docker.pkg.dev/<project>/<repo>/server:<tag> --region <region> \
+  --allow-unauthenticated --cpu 2 --memory 2Gi --min-instances 1 --max-instances 1 --no-cpu-throttling \
+  --set-env-vars DEMO_MODE=1,PUBLIC_BASE_URL=https://<service-url> --set-secrets ANTHROPIC_API_KEY=<secret>:latest
+```
+
+Keep it to one instance: sessions live in SQLite inside the container.
+
 ### Resetting a demo Sheet between takes
 
 Tote itself never deletes rows. For your own test Sheet only, this script puts back the sample shop and empties Messages, Log and Reorder:
@@ -157,7 +183,7 @@ cd server && npx tsx ../scripts/reset-demo-sheet.ts "<Sheet link>" --yes
 cd server && npm test
 ```
 
-The tests run the server logic against an in-memory Sheet: shelf sorting, header aliases, open rows, allocation, the smart default, stock deltas applied at write time, stock held at 0, retries that never drop a job, a lost reply after a landed write and a timed-out write that arrives late (no double write), exact undo after a clamp, a restock or a sort, undo stopping on a hand-edited row or on duplicate lines it can't tell apart, a lost reply to an undo or a pack (recovered from the fence, not failed), the Finish Reorder list taken from the write's result, closed and duplicate order rows, missing keys, a mid-session sort of Orders, Log columns in the seller's order, the spoken-count rules, the note fallback and late drafts, send links, RAW writes, pairing codes and secrets, action keys (a repeated key returns its first answer, a new key with the same count acts again, a late Start packing or Finish can't touch a later session), setup repair, upgrading a database from each earlier build (only proven-unsent work runs), and the one-session-per-Sheet rule.
+The tests run the server logic against an in-memory Sheet: shelf sorting, header aliases, open rows, allocation, the smart default, stock deltas applied at write time, stock held at 0, retries that never drop a job, a lost reply after a landed write and a timed-out write that arrives late (no double write), exact undo after a clamp, a restock or a sort, undo stopping on a hand-edited row or on duplicate lines it can't tell apart, a lost reply to an undo or a pack (recovered from the fence, not failed), the Finish Reorder list taken from the write's result, closed and duplicate order rows, missing keys, a mid-session sort of Orders, Log columns in the seller's order, the spoken-count rules, the note fallback and late drafts, send links, RAW writes, pairing codes and secrets, action keys (a repeated key returns its first answer, a new key with the same count acts again, a late Start packing or Finish can't touch a later session, and a Start or tap that changed nothing still answers a repeat the same way), a refused undo leaving the pick as the Sheet has it and dropping taps queued behind it, Picked never past Qty, duplicate rows told apart by a column past Z and refused when they differ only in case, setup repair, upgrading a database from each earlier build (only proven-unsent work runs, and work that depends on a held job is held too), demo mode, and the one-session-per-Sheet rule.
 
 ## Gestures
 
@@ -174,6 +200,8 @@ A tap within 1.5 seconds of a scroll is ignored, because the G2 sometimes report
 
 - One picker per Sheet at a time. A device that hasn't been seen for 10 minutes gives up its session, so a re-paired phone can take it over.
 - Reading whole tabs suits a Sheet of up to a few thousand rows.
-- Rows are found by key when each write runs, never by a remembered row number, and an undo finds the rows its pick changed by their contents and the Picked value it left, wherever a sort moved them. Duplicate lines of one order and SKU that differ only in Status, Picked or Note can't be told apart after a sort; an undo then stops with `Sheet changed: #… duplicate rows` and writes nothing, so fix Picked by hand. One gap remains: a sort in the second or so between one job's read and its write sends that job's changes to the rows that moved into those places. The Sheets API has no conditional write that could check a row first. Don't sort Orders or Stock while the lens header shows changes waiting.
-- A database from an earlier build is upgraded in place. Of the jobs it left waiting, only each shop's first could have been sent, so that one runs only if its Log receipt proves it never landed. Otherwise it's held: a `check` row in the Log names it, the lens shows `Sheet changed: check the Log`, and nothing of it is written twice. The jobs behind it run in order.
+- Rows are found by key when each write runs, never by a remembered row number, and an undo finds the rows its pick changed by their contents (every column, past Z too) and the Picked value it left, wherever a sort moved them. Duplicate lines of one order and SKU that differ only in Status, Picked or Note, or only in letter case or spacing, can't be told apart after a sort; an undo then stops with `Sheet changed: #… duplicate rows` and writes nothing, so fix Picked by hand. The pick then stays picked on the lens, as it is in the Sheet, and taps on it queued behind the undo are dropped. Picked never goes past Qty: a pick whose units no longer fit stops with `Sheet changed: #… already picked`.
+- **Keep Stock and Orders unsorted for the whole run, from Start until Finish shows no changes waiting.** A sort in the second or so between one job's read and its write sends that job's changes to the rows that moved into those places. The Sheets API has no conditional write that could check a row first, and the lens shows waiting changes only after 20 seconds, so a normal write is never announced.
+- Update the server and the glasses app together. Pack and Finish name their session, so a glasses build from before that gets `Update Tote, then reopen it` instead of acting on a session it didn't mean.
+- A database from an earlier build is upgraded in place. Of the jobs it left waiting, only each shop's first could have been sent. It counts as done if its Log receipt is there. Otherwise it's held, since an older build's write can still land late: a `check` row in the Log names it, the lens shows `Sheet changed: check the Log`, and nothing of it is written twice. Waiting jobs that touch the same SKUs or orders are held with it, each with its own `check` row, because what they would write depends on it. The rest run in order. Taps made after the upgrade aren't held, so check those Log rows before picking the items again.
 - Built and tested in the Even Hub simulator; no physical G2 was available. Ring input and locked-phone behaviour are untested.

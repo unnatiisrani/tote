@@ -27,7 +27,7 @@ export interface OrderRow {
   picked: number
   /** What tells this row apart wherever a sort moves it: every cell except Status, Picked and Note, which Tote writes. */
   print: string
-  /** Every cell. Rows with the same `full` can't be told apart at all, so it can't matter which is which. */
+  /** Every cell, exactly as written. Rows with the same `full` can't be told apart at all, so it can't matter which is which. */
   full: string
 }
 
@@ -117,6 +117,13 @@ function printOf(r: Cell[], own: Set<number>): string {
   return JSON.stringify(vals)
 }
 
+/** Every cell of a row exactly as written: case and spacing count. */
+function exactOf(r: Cell[]): string {
+  const vals = r.map(c => (c === null || c === undefined ? '' : String(c)))
+  while (vals.length && vals[vals.length - 1] === '') vals.pop()
+  return JSON.stringify(vals)
+}
+
 export function readOrders(grid: Grid): { cols: OrderCols; rows: OrderRow[] } {
   const cols = orderColumns(grid[0] ?? [])
   const own = new Set([cols.status, cols.picked, cols.note].filter((c): c is number => c !== undefined))
@@ -139,7 +146,7 @@ export function readOrders(grid: Grid): { cols: OrderCols; rows: OrderRow[] } {
       status: cols.status !== undefined ? text(r[cols.status]) : '',
       picked: cols.picked !== undefined ? Math.max(0, Math.round(toNumber(r[cols.picked]) ?? 0)) : 0,
       print: printOf(r, own),
-      full: printOf(r, new Set()),
+      full: exactOf(r),
     })
   }
   return { cols, rows }

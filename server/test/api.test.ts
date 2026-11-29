@@ -156,7 +156,10 @@ describe('glasses API', () => {
     expect(await again.json()).toEqual({ error: 'short', message: 'Hold to change the count' })
     const pack = await app.request('/api/session/pack', { method: 'POST', body: JSON.stringify({ sessionId: s.sessionId }), headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t}` } })
     expect(pack.status).toBe(409)
-    expect((await app.request('/api/session/pack', { method: 'POST', ...auth(t) })).status).toBe(400)
+    // A glasses build from before Pack named its session gets told to update, not a code.
+    const old = await app.request('/api/session/pack', { method: 'POST', ...auth(t) })
+    expect(old.status).toBe(400)
+    expect(await old.json()).toEqual({ error: 'update_required', message: 'Update Tote, then reopen it' })
   })
 
   it('answers a repeated Idempotency-Key with the saved result instead of acting twice', async () => {

@@ -120,9 +120,11 @@ CREATE INDEX IF NOT EXISTS orders_session ON orders(session_id, position);
 `
 
 /** Adds a column to a table made by an earlier version, if it isn't there yet. */
-function addColumn(db: DB, table: string, column: string, def: string) {
+function addColumn(db: DB, table: string, column: string, def: string): boolean {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]
-  if (!cols.some(c => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`)
+  if (cols.some(c => c.name === column)) return false
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`)
+  return true
 }
 
 export function openDb(path: string): DB {
@@ -139,6 +141,13 @@ export function openDb(path: string): DB {
   addColumn(db, 'outbox', 'attempts', 'INTEGER NOT NULL DEFAULT 0')
   addColumn(db, 'outbox', 'plans', 'TEXT')
   addColumn(db, 'outbox', 'settled_at', 'INTEGER')
+  if (addColumn(db, 'picks', 'confirmed', 'TEXT')) {
+    // A pick's confirmed state is how the Sheet has it once its last landed job is counted.
+    // Picks an earlier version changed: take their state as it is now.
+    db.exec(`UPDATE picks SET confirmed = json_object('id', id, 'status', status, 'op', last_op, 'found', found,
+      'lines', json((SELECT json_group_object(CAST(l.id AS TEXT), l.picked_now) FROM lines l WHERE l.pick_id = picks.id)))
+      WHERE status != 'open'`)
+  }
   db.exec(`CREATE INDEX IF NOT EXISTS outbox_op ON outbox(op)`)
   closeExtraSessions(db)
   // Only one picking or packing session per shop, enforced by SQLite itself.
