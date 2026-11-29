@@ -8,8 +8,8 @@ config({ path: resolve(here, '../../.env'), quiet: true })
 config({ path: resolve(here, '../.env'), quiet: true })
 
 export const env = {
-  port: Number(process.env.PORT || 8787),
-  publicBaseUrl: (process.env.PUBLIC_BASE_URL || 'http://127.0.0.1:8787').replace(/\/$/, ''),
+  port: Number(process.env.PORT || 8788),
+  publicBaseUrl: (process.env.PUBLIC_BASE_URL || 'http://127.0.0.1:8788').replace(/\/$/, ''),
   sheetId: process.env.SHEET_ID?.trim() || '',
   databasePath: process.env.DATABASE_PATH || './tote.db',
   googleServiceAccountJson: process.env.GOOGLE_SERVICE_ACCOUNT_JSON || '',

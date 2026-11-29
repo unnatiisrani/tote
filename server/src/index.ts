@@ -7,10 +7,13 @@ import { log } from './log.js'
 import { Outbox } from './outbox.js'
 import { Pairing } from './pairing.js'
 import { GoogleSheetsApi, serviceAccountEmail, SheetError, type SheetsApi } from './sheet/api.js'
+import { MemorySheets } from './sheet/memory.js'
 import { transcribe } from './stt.js'
 import { Tote } from './tote.js'
 
-let sheetsApi: SheetsApi | null = null
+// SHEETS_MEMORY=1 runs against an in-memory copy of the sample shop, for trying Tote without Google. Dev only.
+const memory = process.env.SHEETS_MEMORY === '1' ? MemorySheets.sample() : null
+let sheetsApi: SheetsApi | null = memory
 const sheets = (): SheetsApi => {
   if (!sheetsApi) {
     if (!env.googleServiceAccountJson) throw new SheetError('GOOGLE_SERVICE_ACCOUNT_JSON is not set', 401, false)
@@ -31,6 +34,11 @@ const app = createApp({
   serviceAccountEmail: serviceAccountEmail(env.googleServiceAccountJson),
 })
 
+if (memory) {
+  // Lets you look at the in-memory Sheet while testing: GET /dev/sheet
+  app.get('/dev/sheet', c => c.json(Object.fromEntries(memory.tabs)))
+}
+
 purgeOld(db)
 setInterval(() => purgeOld(db), 3600 * 1000).unref()
 outbox.resumeAll()
@@ -40,7 +48,7 @@ serve({ fetch: app.fetch, port: env.port, hostname: '0.0.0.0' }, info => {
     port: info.port,
     publicBaseUrl: env.publicBaseUrl,
     singleSheet: !!env.sheetId,
-    sheets: !!env.googleServiceAccountJson,
+    sheets: memory ? 'memory' : !!env.googleServiceAccountJson,
     claude: !!env.anthropicApiKey,
     stt: env.sttProvider,
   })

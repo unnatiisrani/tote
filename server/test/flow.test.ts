@@ -8,7 +8,7 @@ import { SheetError } from '../src/sheet/api.js'
 import { TABS } from '../src/sheet/schema.js'
 import { prepareSheet } from '../src/sheet/setup.js'
 import { Tote, ToteError, type Device } from '../src/tote.js'
-import { FakeSheets } from './fakeSheets.js'
+import { MemorySheets as FakeSheets } from '../src/sheet/memory.js'
 
 class FakeAi implements Ai {
   inputs: unknown[] = []

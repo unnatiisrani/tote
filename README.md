@@ -112,7 +112,7 @@ or link your own Sheet from the setup page on your phone (step 5). Setup adds an
 
 ```sh
 # Terminal 1: the server
-cd server && npm install && npm start            # http://127.0.0.1:8787, GET /health → ok
+cd server && npm install && npm start            # http://127.0.0.1:8788, GET /health → ok
 
 # Terminal 2: the glasses app and the simulator
 cd glasses && npm install
@@ -123,7 +123,7 @@ npm run sim                                      # Even Hub simulator, automatio
 For real glasses, expose the server over HTTPS and point the build at it:
 
 ```sh
-cloudflared tunnel --url http://localhost:8787   # prints https://<name>.trycloudflare.com
+cloudflared tunnel --url http://localhost:8788   # prints https://<name>.trycloudflare.com
 # Put that origin in PUBLIC_BASE_URL in .env and in glasses/app.json network.whitelist, then:
 cd glasses && npm run dev -- --host 0.0.0.0
 npx evenhub qr --url "http://<your-LAN-IP>:5174"

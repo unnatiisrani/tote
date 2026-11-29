@@ -1,6 +1,6 @@
-import type { Cell, Grid, SheetsApi } from '../src/sheet/api.js'
-import { SheetError } from '../src/sheet/api.js'
-import { HEADERS, SAMPLE, TABS } from '../src/sheet/schema.js'
+import type { Cell, Grid, SheetsApi } from './api.js'
+import { SheetError } from './api.js'
+import { HEADERS, SAMPLE, TABS } from './schema.js'
 
 function colIndex(letters: string): number {
   let n = 0
@@ -20,8 +20,8 @@ function parseRange(range: string) {
   }
 }
 
-/** An in-memory spreadsheet that answers the same calls Tote makes. */
-export class FakeSheets implements SheetsApi {
+/** An in-memory spreadsheet that answers the same calls Tote makes. Used by the tests, and by the server with SHEETS_MEMORY=1 for a demo without Google. */
+export class MemorySheets implements SheetsApi {
   tabs = new Map<string, Cell[][]>()
   title = 'Clay & Co. stock'
   calls: { op: string; args: unknown }[] = []
@@ -99,8 +99,8 @@ export class FakeSheets implements SheetsApi {
   }
 
   /** A Sheet already laid out with the sample shop. */
-  static sample(): FakeSheets {
-    const f = new FakeSheets()
+  static sample(): MemorySheets {
+    const f = new MemorySheets()
     f.tabs.set(TABS.stock, [HEADERS.stock, ...SAMPLE.stock.map(r => [...r])])
     f.tabs.set(TABS.orders, [HEADERS.orders, ...SAMPLE.orders.map(r => [...r])])
     f.tabs.set(TABS.setup, [HEADERS.setup, ...SAMPLE.setup.map(r => [...r])])

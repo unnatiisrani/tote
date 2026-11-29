@@ -6,7 +6,7 @@ import { Outbox } from '../src/outbox.js'
 import { CODE_TTL_MS, Pairing } from '../src/pairing.js'
 import { SheetError } from '../src/sheet/api.js'
 import { Tote } from '../src/tote.js'
-import { FakeSheets } from './fakeSheets.js'
+import { MemorySheets as FakeSheets } from '../src/sheet/memory.js'
 
 const ai: Ai = {
   draftNote: async () => ({ message: 'Hi {customer}, sorry.', source: 'claude' }),
