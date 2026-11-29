@@ -1,0 +1,173 @@
+import { Hono, type Context } from 'hono'
+import { cors } from 'hono/cors'
+import { readSpokenCount, type Ai } from './ai.js'
+import { log } from './log.js'
+import type { Pairing } from './pairing.js'
+import { setupPage } from './setupPage.js'
+import { sheetIdFromUrl, toSheetError } from './sheet/api.js'
+import { SttUnavailable } from './stt.js'
+import { ToteError, type Device, type Tote } from './tote.js'
+
+export interface AppDeps {
+  tote: Tote
+  pairing: Pairing
+  ai: Ai
+  transcribe: (pcm: Uint8Array) => Promise<string>
+  publicBaseUrl: string
+  /** Single-sheet mode (dev only). */
+  sheetId: string
+  serviceAccountEmail: string
+}
+
+const MAX_PCM_BYTES = 16000 * 2 * 6 + 3200 // 6 seconds, plus a little slack
+
+type Env = { Variables: { device: Device } }
+
+export function createApp(deps: AppDeps) {
+  const { tote, pairing } = deps
+  const app = new Hono<Env>()
+  app.use('*', cors())
+
+  app.onError((err, c) => {
+    if (err instanceof ToteError) {
+      return c.json({ error: err.code, ...(err.lens ? { message: err.lens } : {}) }, err.status)
+    }
+    log.error('http.error', { path: c.req.path, error: String(err), stack: (err as Error)?.stack?.split('\n').slice(0, 4).join(' | ') })
+    return c.json({ error: 'internal' }, 500)
+  })
+
+  app.get('/health', c => c.text('ok'))
+
+  // ---------- pairing and setup ----------
+
+  let singleShop: Promise<{ shopId: number; title: string }> | null = null
+  const connectSingle = () => {
+    singleShop ??= tote.connectSheet(deps.sheetId, false).catch(err => { singleShop = null; throw err })
+    return singleShop
+  }
+
+  app.post('/api/pair/start', async c => {
+    if (deps.sheetId) {
+      try {
+        const shop = await connectSingle()
+        return c.json({ token: pairing.pairDirect(shop.shopId), sheetTitle: shop.title })
+      } catch (err) {
+        const e = toSheetError(err)
+        log.warn('pair.single', { status: e.status, error: e.message })
+        const message = e.status === 403 ? 'Share the Sheet with Tote again' : 'Sheet not reachable. Retrying'
+        return c.json({ error: 'sheet', message }, 502)
+      }
+    }
+    const p = pairing.start()
+    return c.json({ ...p, setupUrl: `${deps.publicBaseUrl}/setup` })
+  })
+
+  app.get('/api/pair/status', c => {
+    const id = Number(c.req.query('pairingId'))
+    if (!Number.isInteger(id)) return c.json({ error: 'bad_request' }, 400)
+    const res = pairing.status(id)
+    if (res.token) {
+      const device = pairing.authenticate(res.token)
+      const title = device ? tote.state(device).shop.sheetTitle : ''
+      return c.json({ ...res, sheetTitle: title })
+    }
+    return c.json(res)
+  })
+
+  app.get('/setup', c => c.html(setupPage({ code: c.req.query('code') ?? '' })))
+
+  app.post('/setup', async c => {
+    const form = await c.req.parseBody()
+    const code = String(form.code ?? '').trim().toUpperCase()
+    const sheetUrl = String(form.sheetUrl ?? '').trim()
+    const sample = form.sample === 'on' || form.sample === 'true' || form.sample === '1'
+    const fail = (error: string, status: 400 | 403 | 502 = 400) => c.html(setupPage({ code, sheetUrl, sample, error }), status)
+    if (!pairing.isUsable(code)) return fail('That code has expired or was already used. Double-tap on the glasses to close Tote, open it again, and use the new code.')
+    const sheetId = sheetIdFromUrl(sheetUrl)
+    if (!sheetId) return fail("That doesn't look like a Google Sheet link. Copy it from the browser's address bar.")
+    let connected
+    try {
+      connected = await tote.connectSheet(sheetId, sample)
+    } catch (err) {
+      const e = toSheetError(err)
+      log.warn('setup.sheet', { status: e.status, error: e.message })
+      if (e.status === 403 || e.status === 404) {
+        return fail(`Share the Sheet with ${deps.serviceAccountEmail || 'the Tote service account'} as Editor, then try again.`, 403)
+      }
+      return fail('Google Sheets is not reachable right now. Try again in a minute.', 502)
+    }
+    if (!pairing.complete(code, connected.shopId)) return fail('That code has expired or was already used.')
+    log.info('setup.paired', { shop: connected.shopId, seeded: connected.seeded })
+    return c.html(setupPage({ done: { title: connected.title, seeded: connected.seeded } }))
+  })
+
+  // ---------- glasses API ----------
+
+  const api = new Hono<Env>()
+  api.use('*', async (c, next) => {
+    if (c.req.path.startsWith('/api/pair/')) return next()
+    const auth = c.req.header('authorization') ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : ''
+    const device = pairing.authenticate(token)
+    if (!device) return c.json({ error: 'unauthorized' }, 401)
+    c.set('device', device)
+    await next()
+  })
+
+  const dev = (c: Context<Env>) => c.get('device')
+  const idParam = (c: Context<Env>) => {
+    const id = Number(c.req.param('id'))
+    if (!Number.isInteger(id)) throw new ToteError(400, 'bad_id')
+    return id
+  }
+  const jsonBody = async (c: Context<Env>): Promise<Record<string, unknown>> => {
+    try { return await c.req.json() } catch { return {} }
+  }
+
+  api.get('/state', async c => {
+    try {
+      return c.json(await tote.readyState(dev(c)))
+    } catch (err) {
+      if (err instanceof ToteError && err.lens) {
+        // The Sheet can't be read for the ready screen: show the state with the notice.
+        return c.json({ ...tote.state(dev(c)), notice: err.lens })
+      }
+      throw err
+    }
+  })
+  api.post('/session/start', async c => c.json(await tote.startSession(dev(c))))
+  api.post('/picks/:id/toggle', async c => {
+    const body = await jsonBody(c)
+    const to = body.to === 'picked' || body.to === 'open' ? body.to : undefined
+    return c.json(tote.togglePick(dev(c), idParam(c), to))
+  })
+  api.post('/picks/:id/short', async c => {
+    const body = await jsonBody(c)
+    return c.json(tote.shortPick(dev(c), idParam(c), Number(body.found)))
+  })
+  api.post('/voice/count', async c => {
+    const pick = tote.pickForVoice(dev(c), Number(c.req.query('pickId')))
+    const buf = new Uint8Array(await c.req.arrayBuffer())
+    if (buf.byteLength > MAX_PCM_BYTES) return c.json({ error: 'too_long' }, 413)
+    if (buf.byteLength < 3200) return c.json({ transcript: '', understood: false, count: 0 })
+    let transcript = ''
+    try {
+      transcript = await deps.transcribe(buf)
+    } catch (err) {
+      log.warn('voice.stt', { error: String(err) })
+      if (err instanceof SttUnavailable) return c.json({ error: 'stt_unavailable', message: 'Mic not available. Scroll instead' }, 503)
+      return c.json({ transcript: '', understood: false, count: 0 })
+    }
+    const res = await readSpokenCount(deps.ai, pick.item, pick.need, transcript)
+    log.info('voice.count', { pick: pick.id, understood: res.understood, count: res.count, bytes: buf.byteLength })
+    return c.json({ transcript, ...res })
+  })
+  api.post('/session/pack', c => c.json(tote.startPacking(dev(c))))
+  api.post('/orders/:id/packed', c => c.json(tote.orderPacked(dev(c), idParam(c))))
+  api.post('/notes/:id/approve', c => c.json(tote.decideNote(dev(c), idParam(c), 'approved')))
+  api.post('/notes/:id/skip', c => c.json(tote.decideNote(dev(c), idParam(c), 'skipped')))
+  api.post('/session/finish', c => c.json(tote.finish(dev(c))))
+
+  app.route('/api', api)
+  return app
+}

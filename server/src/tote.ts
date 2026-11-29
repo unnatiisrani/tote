@@ -1,0 +1,549 @@
+import type { Ai } from './ai.js'
+import type { NoteView, OrderView, PickView, ReadyPreview, ShortResult, StateResponse, Summary } from './api-types.js'
+import type { DB } from './db.js'
+import { allocate, buildPlan, smartDefault } from './domain/plan.js'
+import { fillCustomer, firstName, sendLink, type NoteInput } from './domain/text.js'
+import { log } from './log.js'
+import { enqueue, nowText, type Job, type LogEntry, type Outbox } from './outbox.js'
+import { toSheetError, type SheetsApi } from './sheet/api.js'
+import { HeaderError, readOrders, readSettings, readStock, type Settings } from './sheet/read.js'
+import { quoteTab, TABS } from './sheet/schema.js'
+import { prepareSheet } from './sheet/setup.js'
+
+export class ToteError extends Error {
+  constructor(readonly status: 400 | 401 | 403 | 404 | 409 | 502 | 503, readonly code: string, readonly lens?: string) {
+    super(lens ?? code)
+  }
+}
+
+export interface Device { id: number; shopId: number }
+
+interface ShopRow { id: number; sheet_id: string; sheet_title: string; settings: string }
+interface SessionRow { id: number; shop_id: number; device_id: number; phase: 'picking' | 'packing' | 'done'; version: number; units: number; summary: string | null; started_at: number; finished_at: number | null }
+interface PickRow { id: number; session_id: number; sku: string; item: string; shelf: string; known: number; need: number; found: number | null; status: 'open' | 'picked' | 'short'; sheet_on_hand: number | null; reorder_at: number | null; position: number }
+interface OrderRowDb { id: number; session_id: number; order_no: string; order_date: string; day: number | null; customer: string; customer_first: string; contact: string; status: 'open' | 'packed' | 'short'; position: number }
+interface LineRow { id: number; session_id: number; pick_id: number | null; order_id: number; sku: string; item: string; qty: number; picked_before: number; picked_now: number; position: number }
+interface NoteRow { id: number; order_id: number; message: string; source: 'claude' | 'fallback' | null; status: 'drafting' | 'ready' | 'approved' | 'skipped'; gen: number }
+
+/** A device that hasn't been seen for this long no longer holds the Sheet's session. */
+const STALE_DEVICE_MS = 10 * 60 * 1000
+
+export function dayLabel(day: number | null, dateText: string, now = new Date()): string {
+  if (day === null || !Number.isFinite(day)) return dateText
+  const today = Math.floor((now.getTime() - now.getTimezoneOffset() * 60000) / 86400000) + 25569
+  const diff = today - day
+  if (diff === 0) return 'today'
+  if (diff === 1) return 'yesterday'
+  if (diff > 1 && diff < 7) return `${diff} days ago`
+  return dateText
+}
+
+export class Tote {
+  /** Background note drafts, so tests can wait for them. */
+  readonly drafts = new Set<Promise<void>>()
+  private previewCache = new Map<number, { at: number; preview: ReadyPreview }>()
+
+  constructor(
+    private db: DB,
+    private sheets: () => SheetsApi,
+    private outbox: Outbox,
+    private ai: Ai,
+    private now = () => Date.now(),
+  ) {}
+
+  // ---------- shops ----------
+
+  /** Opens the Sheet, creates missing tabs (and sample data if asked), and records the shop. */
+  async connectSheet(sheetId: string, sample: boolean): Promise<{ shopId: number; title: string; seeded: boolean }> {
+    const prepared = await prepareSheet(this.sheets(), sheetId, { sample })
+    const existing = this.db.prepare(`SELECT id FROM shops WHERE sheet_id = ?`).get(sheetId) as { id: number } | undefined
+    let shopId: number
+    if (existing) {
+      this.db.prepare(`UPDATE shops SET sheet_title = ?, settings = ? WHERE id = ?`).run(prepared.title, JSON.stringify(prepared.settings), existing.id)
+      shopId = existing.id
+    } else {
+      shopId = Number(this.db.prepare(`INSERT INTO shops (sheet_id, sheet_title, settings, created_at) VALUES (?, ?, ?, ?)`)
+        .run(sheetId, prepared.title, JSON.stringify(prepared.settings), this.now()).lastInsertRowid)
+    }
+    log.info('shop.connected', { shop: shopId, created: prepared.createdTabs, seeded: prepared.seeded })
+    return { shopId, title: prepared.title, seeded: prepared.seeded }
+  }
+
+  private shop(shopId: number): ShopRow & { s: Settings } {
+    const row = this.db.prepare(`SELECT * FROM shops WHERE id = ?`).get(shopId) as ShopRow | undefined
+    if (!row) throw new ToteError(401, 'no_shop')
+    return { ...row, s: JSON.parse(row.settings) as Settings }
+  }
+
+  /** Reads Stock, Orders and Setup whole in one batchGet. */
+  private async readSheet(shopId: number) {
+    const shop = this.shop(shopId)
+    let grids
+    try {
+      grids = await this.sheets().batchGet(shop.sheet_id, [
+        `${quoteTab(TABS.stock)}!A1:Z`, `${quoteTab(TABS.orders)}!A1:Z`, `${quoteTab(TABS.setup)}!A1:B`,
+      ])
+    } catch (err) {
+      const e = toSheetError(err)
+      if (e.status === 403) throw new ToteError(403, 'sheet_forbidden', 'Share the Sheet with Tote again')
+      throw new ToteError(502, 'sheet_unreachable', 'Sheet not reachable. Retrying')
+    }
+    try {
+      const stock = readStock(grids[0] ?? [])
+      const orders = readOrders(grids[1] ?? [])
+      const settings = readSettings(grids[2] ?? [])
+      this.db.prepare(`UPDATE shops SET settings = ? WHERE id = ?`).run(JSON.stringify(settings), shopId)
+      return { stock: stock.rows, orders: orders.rows, settings }
+    } catch (err) {
+      if (err instanceof HeaderError) throw new ToteError(409, 'sheet_headers', `Sheet changed: ${err.message.replace(/^(\w+) has no (.+) column$/, '$2 missing')}`)
+      throw err
+    }
+  }
+
+  // ---------- sessions ----------
+
+  private openSessionForShop(shopId: number): SessionRow | undefined {
+    return this.db.prepare(`SELECT * FROM sessions WHERE shop_id = ? AND phase IN ('picking','packing') ORDER BY id DESC LIMIT 1`).get(shopId) as SessionRow | undefined
+  }
+
+  private sessionFor(device: Device): SessionRow | undefined {
+    const s = this.openSessionForShop(device.shopId)
+    return s && s.device_id === device.id ? s : undefined
+  }
+
+  private requireSession(device: Device): SessionRow {
+    const s = this.sessionFor(device)
+    if (!s) throw new ToteError(409, 'no_session', 'No session open. Tap to start')
+    return s
+  }
+
+  private bump(sessionId: number) {
+    this.db.prepare(`UPDATE sessions SET version = version + 1 WHERE id = ?`).run(sessionId)
+  }
+
+  async preview(shopId: number): Promise<ReadyPreview> {
+    const cached = this.previewCache.get(shopId)
+    if (cached && this.now() - cached.at < 3000) return cached.preview
+    const { stock, orders } = await this.readSheet(shopId)
+    const plan = buildPlan(stock, orders)
+    const oldest = plan.orders[0]
+    const preview: ReadyPreview = {
+      orders: plan.orders.length,
+      units: plan.units,
+      picks: plan.picks.length,
+      oldest: oldest ? { orderNo: oldest.orderNo, label: dayLabel(Number.isFinite(oldest.day) ? oldest.day : null, oldest.dateText, new Date(this.now())) } : null,
+    }
+    this.previewCache.set(shopId, { at: this.now(), preview })
+    return preview
+  }
+
+  /** Reads the Sheet and builds the session, or resumes this device's open session. */
+  async startSession(device: Device): Promise<StateResponse> {
+    const open = this.openSessionForShop(device.shopId)
+    if (open) {
+      if (open.device_id === device.id) return this.state(device)
+      const other = this.db.prepare(`SELECT last_seen_at FROM devices WHERE id = ?`).get(open.device_id) as { last_seen_at: number | null } | undefined
+      if (other?.last_seen_at && this.now() - other.last_seen_at < STALE_DEVICE_MS) {
+        throw new ToteError(409, 'busy', 'Someone else is picking from this Sheet')
+      }
+      // The other device went quiet: this one takes the session over.
+      this.db.prepare(`UPDATE sessions SET device_id = ?, version = version + 1 WHERE id = ?`).run(device.id, open.id)
+      log.info('session.takeover', { shop: device.shopId, session: open.id, device: device.id })
+      return this.state(device)
+    }
+    const { stock, orders } = await this.readSheet(device.shopId)
+    const plan = buildPlan(stock, orders)
+    this.previewCache.delete(device.shopId)
+    if (!plan.orders.length) return this.state(device)
+
+    const sessionId = this.db.transaction(() => {
+      const sid = Number(this.db.prepare(`INSERT INTO sessions (shop_id, device_id, phase, version, units, started_at) VALUES (?, ?, 'picking', 1, ?, ?)`)
+        .run(device.shopId, device.id, plan.units, this.now()).lastInsertRowid)
+      const insPick = this.db.prepare(`INSERT INTO picks (session_id, sku, item, shelf, known, need, status, sheet_on_hand, reorder_at, position) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`)
+      const insOrder = this.db.prepare(`INSERT INTO orders (session_id, order_no, order_date, day, customer, customer_first, contact, status, position) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)`)
+      const insLine = this.db.prepare(`INSERT INTO lines (session_id, pick_id, order_id, sku, item, qty, picked_before, picked_now, position) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`)
+      const pickIds = new Map<string, number>()
+      const itemByKey = new Map<string, string>()
+      plan.picks.forEach((p, i) => {
+        pickIds.set(p.key, Number(insPick.run(sid, p.sku, p.item, p.shelf, p.known ? 1 : 0, p.need, p.sheetOnHand, p.reorderAt, i).lastInsertRowid))
+      })
+      for (const s of stock) if (!itemByKey.has(s.key)) itemByKey.set(s.key, s.item)
+      let linePos = 0
+      plan.orders.forEach((o, i) => {
+        const oid = Number(insOrder.run(sid, o.orderNo, o.dateText, Number.isFinite(o.day) ? o.day : null, o.customer, firstName(o.customer), o.contact, i).lastInsertRowid)
+        for (const l of o.lines) {
+          insLine.run(sid, l.need > 0 ? pickIds.get(l.key) ?? null : null, oid, l.sku, itemByKey.get(l.key) ?? l.sku, l.qty, l.pickedBefore, linePos++)
+        }
+      })
+      return sid
+    })()
+    log.info('session.start', { shop: device.shopId, session: sessionId, orders: plan.orders.length, picks: plan.picks.length, units: plan.units })
+    return this.state(device)
+  }
+
+  private picks(sessionId: number): PickRow[] {
+    return this.db.prepare(`SELECT * FROM picks WHERE session_id = ? ORDER BY position`).all(sessionId) as PickRow[]
+  }
+  private orders(sessionId: number): OrderRowDb[] {
+    return this.db.prepare(`SELECT * FROM orders WHERE session_id = ? ORDER BY position`).all(sessionId) as OrderRowDb[]
+  }
+  private lines(sessionId: number): LineRow[] {
+    return this.db.prepare(`SELECT * FROM lines WHERE session_id = ? ORDER BY position`).all(sessionId) as LineRow[]
+  }
+  private notes(sessionId: number): NoteRow[] {
+    return this.db.prepare(`SELECT n.* FROM notes n JOIN orders o ON o.id = n.order_id WHERE o.session_id = ? ORDER BY o.position`).all(sessionId) as NoteRow[]
+  }
+
+  private pickOf(device: Device, pickId: number): { session: SessionRow; pick: PickRow } {
+    const session = this.requireSession(device)
+    const pick = this.db.prepare(`SELECT * FROM picks WHERE id = ? AND session_id = ?`).get(pickId, session.id) as PickRow | undefined
+    if (!pick) throw new ToteError(404, 'no_pick')
+    return { session, pick }
+  }
+
+  /** Lines of a pick, oldest order first, with their order. */
+  private pickLines(pickId: number) {
+    return this.db.prepare(
+      `SELECT l.*, o.order_no, o.position AS order_pos FROM lines l JOIN orders o ON o.id = l.order_id WHERE l.pick_id = ? ORDER BY o.position, l.position`,
+    ).all(pickId) as (LineRow & { order_no: string; order_pos: number })[]
+  }
+
+  /** Tap on a pick: marks it picked, or undoes it. `to` makes retries safe. */
+  togglePick(device: Device, pickId: number, to?: 'picked' | 'open'): StateResponse {
+    const { session, pick } = this.pickOf(device, pickId)
+    if (session.phase !== 'picking') throw new ToteError(409, 'not_picking')
+    if (pick.status === 'short') throw new ToteError(409, 'short', 'Hold to change the count')
+    const target = to ?? (pick.status === 'picked' ? 'open' : 'picked')
+    if (target === pick.status) return this.state(device)
+
+    const lines = this.pickLines(pick.id)
+    const orderList = lines.map(l => `${l.order_no} x${l.qty - l.picked_before}`).join(', ')
+    const time = nowText(new Date(this.now()))
+    this.db.transaction(() => {
+      const job: Job = { sessionId: session.id, kind: target === 'picked' ? 'pick' : 'unpick', orders: [], log: [] }
+      const setLine = this.db.prepare(`UPDATE lines SET picked_now = ? WHERE id = ?`)
+      let units = 0
+      for (const l of lines) {
+        const need = l.qty - l.picked_before
+        const now = target === 'picked' ? need : 0
+        units += target === 'picked' ? need : l.picked_now
+        setLine.run(now, l.id)
+        const total = l.picked_before + now
+        job.orders!.push({ orderNo: l.order_no, sku: l.sku, picked: total > 0 ? total : '' })
+      }
+      if (pick.known) job.stock = [{ sku: pick.sku, delta: target === 'picked' ? -units : units }]
+      const entry: LogEntry = {
+        time, event: job.kind, sku: pick.sku, order: orderList,
+        change: pick.known ? `${target === 'picked' ? '-' : '+'}${units}` : '0',
+        detail: pick.known ? pick.item : `${pick.item}: SKU not in Stock`,
+        stockSku: pick.known ? pick.sku : undefined,
+      }
+      job.log!.push(entry)
+      this.db.prepare(`UPDATE picks SET status = ? WHERE id = ?`).run(target, pick.id)
+      this.bump(session.id)
+      enqueue(this.db, device.shopId, job, this.now())
+    })()
+    this.outbox.wake(device.shopId)
+    log.info('pick.toggle', { shop: device.shopId, session: session.id, pick: pick.id, to: target })
+    return this.state(device)
+  }
+
+  /** Short shelf: gives the found units to the oldest orders first and sets On hand to 0. */
+  shortPick(device: Device, pickId: number, found: number): StateResponse & { result: ShortResult } {
+    const { session, pick } = this.pickOf(device, pickId)
+    if (session.phase !== 'picking') throw new ToteError(409, 'not_picking')
+    const n = Math.round(Number(found))
+    if (!Number.isFinite(n) || n < 0 || n > pick.need - 1) throw new ToteError(400, 'bad_count')
+
+    const lines = this.pickLines(pick.id)
+    const alloc = allocate(lines.map(l => ({ id: l.id, need: l.qty - l.picked_before })), n)
+    const time = nowText(new Date(this.now()))
+    const touchedOrders = new Set(lines.map(l => l.order_id))
+    this.db.transaction(() => {
+      const setLine = this.db.prepare(`UPDATE lines SET picked_now = ? WHERE id = ?`)
+      const job: Job = { sessionId: session.id, kind: 'short', orders: [], log: [] }
+      for (const l of lines) {
+        const got = alloc.get(l.id) ?? 0
+        setLine.run(got, l.id)
+        const total = l.picked_before + got
+        job.orders!.push({ orderNo: l.order_no, sku: l.sku, picked: total > 0 ? total : '' })
+      }
+      if (pick.known) job.stock = [{ sku: pick.sku, set: 0 }]
+      job.log!.push({
+        time, event: 'short', sku: pick.sku,
+        order: lines.map(l => `${l.order_no} ${alloc.get(l.id) ?? 0}/${l.qty - l.picked_before}`).join(', '),
+        change: `found ${n} of ${pick.need}`,
+        detail: pick.known ? `${pick.item}: shelf had ${n}, Sheet said ${pick.sheet_on_hand ?? '?'}` : `${pick.item}: SKU not in Stock`,
+        stockSku: pick.known ? pick.sku : undefined,
+      })
+      this.db.prepare(`UPDATE picks SET status = 'short', found = ? WHERE id = ?`).run(n, pick.id)
+      this.bump(session.id)
+      enqueue(this.db, device.shopId, job, this.now())
+    })()
+    this.outbox.wake(device.shopId)
+
+    const drafting: string[] = []
+    for (const orderId of touchedOrders) {
+      const order = this.db.prepare(`SELECT * FROM orders WHERE id = ?`).get(orderId) as OrderRowDb
+      if (this.orderIsShort(orderId)) {
+        drafting.push(order.order_no)
+        this.startDraft(session.id, orderId)
+      } else {
+        this.db.prepare(`DELETE FROM notes WHERE order_id = ? AND status IN ('drafting','ready')`).run(orderId)
+      }
+    }
+    log.info('pick.short', { shop: device.shopId, session: session.id, pick: pick.id, found: n, need: pick.need })
+    const result: ShortResult = {
+      item: pick.item, found: n, need: pick.need,
+      orders: lines.map(l => ({ orderNo: l.order_no, got: alloc.get(l.id) ?? 0, qty: l.qty - l.picked_before })),
+      drafting: drafting.filter(o => {
+        const note = this.db.prepare(`SELECT n.status FROM notes n JOIN orders o ON o.id = n.order_id WHERE o.session_id = ? AND o.order_no = ?`).get(session.id, o) as { status: string } | undefined
+        return note?.status !== 'approved'
+      }),
+    }
+    return { ...this.state(device), result }
+  }
+
+  /** An order is short when any of its lines got less than it needs on a short pick. */
+  private orderIsShort(orderId: number): boolean {
+    const r = this.db.prepare(
+      `SELECT COUNT(*) n FROM lines l JOIN picks p ON p.id = l.pick_id WHERE l.order_id = ? AND p.status = 'short' AND l.picked_now < l.qty - l.picked_before`,
+    ).get(orderId) as { n: number }
+    return r.n > 0
+  }
+
+  private noteInput(orderId: number): NoteInput {
+    const order = this.db.prepare(`SELECT o.*, s.shop_id FROM orders o JOIN sessions s ON s.id = o.session_id WHERE o.id = ?`).get(orderId) as OrderRowDb & { shop_id: number }
+    const shop = this.shop(order.shop_id)
+    const lines = this.db.prepare(
+      `SELECT l.*, p.status AS pick_status FROM lines l LEFT JOIN picks p ON p.id = l.pick_id WHERE l.order_id = ? ORDER BY l.position`,
+    ).all(orderId) as (LineRow & { pick_status: string | null })[]
+    const missing: NoteInput['missing'] = []
+    const shipping: string[] = []
+    for (const l of lines) {
+      // A pick still open is expected to ship in full; only a short pick leaves units missing.
+      const got = l.pick_status === 'short' ? l.picked_before + l.picked_now : l.qty
+      if (got < l.qty) missing.push({ item: l.item, missing: l.qty - got, ordered: l.qty })
+      if (got > 0) shipping.push(`${l.item} x${got}`)
+    }
+    // Only items, quantities, the order number, the shop and the restock promise. No customer data.
+    return { shop: shop.s.shopName, order: order.order_no, missing, shipping_now: shipping, restock_promise: shop.s.restockPromise }
+  }
+
+  private startDraft(sessionId: number, orderId: number) {
+    const existing = this.db.prepare(`SELECT * FROM notes WHERE order_id = ?`).get(orderId) as NoteRow | undefined
+    if (existing?.status === 'approved') return
+    let gen: number
+    if (existing) {
+      gen = existing.gen + 1
+      this.db.prepare(`UPDATE notes SET status = 'drafting', message = '', source = NULL, gen = ? WHERE id = ?`).run(gen, existing.id)
+    } else {
+      gen = 1
+      this.db.prepare(`INSERT INTO notes (order_id, status, gen) VALUES (?, 'drafting', 1)`).run(orderId)
+    }
+    const input = this.noteInput(orderId)
+    const p = this.ai.draftNote(input).then(res => {
+      const note = this.db.prepare(`SELECT * FROM notes WHERE order_id = ?`).get(orderId) as NoteRow | undefined
+      // A newer draft or a decision supersedes this one.
+      if (!note || note.gen !== gen || note.status !== 'drafting') return
+      this.db.prepare(`UPDATE notes SET message = ?, source = ?, status = 'ready' WHERE id = ?`).run(res.message, res.source, note.id)
+      this.bump(sessionId)
+      log.info('note.ready', { session: sessionId, order: orderId, source: res.source })
+    }).catch(err => log.error('note.draft', { session: sessionId, order: orderId, error: String(err) }))
+      .finally(() => this.drafts.delete(p))
+    this.drafts.add(p)
+  }
+
+  /** "Start packing". Refuses while a pick is open. */
+  startPacking(device: Device): StateResponse {
+    const session = this.requireSession(device)
+    if (session.phase === 'packing') return this.state(device)
+    const open = (this.db.prepare(`SELECT COUNT(*) n FROM picks WHERE session_id = ? AND status = 'open'`).get(session.id) as { n: number }).n
+    if (open > 0) throw new ToteError(409, 'open_picks', `Start packing · ${open} open`)
+    this.db.prepare(`UPDATE sessions SET phase = 'packing', version = version + 1 WHERE id = ?`).run(session.id)
+    log.info('session.pack', { shop: device.shopId, session: session.id })
+    return this.state(device)
+  }
+
+  orderPacked(device: Device, orderId: number): StateResponse {
+    const session = this.requireSession(device)
+    if (session.phase !== 'packing') throw new ToteError(409, 'not_packing')
+    const order = this.db.prepare(`SELECT * FROM orders WHERE id = ? AND session_id = ?`).get(orderId, session.id) as OrderRowDb | undefined
+    if (!order) throw new ToteError(404, 'no_order')
+    if (order.status !== 'open') return this.state(device)
+    const lines = this.db.prepare(`SELECT * FROM lines WHERE order_id = ? ORDER BY position`).all(orderId) as LineRow[]
+    const shortLines = lines.filter(l => l.picked_before + l.picked_now < l.qty)
+    const status = shortLines.length ? 'short' : 'packed'
+    const sheetStatus = status === 'short' ? 'Short' : 'Packed'
+    const detail = shortLines.length ? `Short: ${shortLines.map(l => `${l.qty - l.picked_before - l.picked_now} ${l.item}`).join(', ')}` : 'Packed'
+    this.db.transaction(() => {
+      const job: Job = {
+        sessionId: session.id,
+        kind: 'packed',
+        orders: lines.map(l => {
+          const short = l.qty - l.picked_before - l.picked_now
+          return { orderNo: order.order_no, sku: l.sku, status: sheetStatus, ...(short > 0 ? { note: `Short ${short} ${l.item}. Note in Messages` } : {}) }
+        }),
+        log: [{ time: nowText(new Date(this.now())), event: 'packed', sku: '', order: order.order_no, change: '', detail }],
+      }
+      this.db.prepare(`UPDATE orders SET status = ? WHERE id = ?`).run(status, orderId)
+      this.bump(session.id)
+      enqueue(this.db, device.shopId, job, this.now())
+    })()
+    this.outbox.wake(device.shopId)
+    // An order left with nothing picked still gets a note, if it doesn't have one.
+    if (status === 'short' && !this.db.prepare(`SELECT 1 FROM notes WHERE order_id = ?`).get(orderId)) this.startDraft(session.id, orderId)
+    log.info('order.packed', { shop: device.shopId, session: session.id, order: order.order_no, status })
+    return this.state(device)
+  }
+
+  decideNote(device: Device, noteId: number, decision: 'approved' | 'skipped'): StateResponse {
+    const session = this.requireSession(device)
+    const note = this.db.prepare(
+      `SELECT n.*, o.order_no, o.customer, o.customer_first, o.contact FROM notes n JOIN orders o ON o.id = n.order_id WHERE n.id = ? AND o.session_id = ?`,
+    ).get(noteId, session.id) as (NoteRow & { order_no: string; customer: string; customer_first: string; contact: string }) | undefined
+    if (!note) throw new ToteError(404, 'no_note')
+    if (note.status === 'approved' || note.status === 'skipped') return this.state(device)
+    if (note.status === 'drafting') throw new ToteError(409, 'drafting', 'Drafting the note...')
+    const shop = this.shop(device.shopId)
+    const text = fillCustomer(note.message, note.customer_first)
+    const full = shop.s.signOff ? `${text}\n${shop.s.signOff}` : text
+    const link = sendLink(note.contact, full, { shopName: shop.s.shopName, orderNo: note.order_no, countryCode: shop.s.countryCode })
+    this.db.transaction(() => {
+      this.db.prepare(`UPDATE notes SET status = ? WHERE id = ?`).run(decision, noteId)
+      this.bump(session.id)
+      enqueue(this.db, device.shopId, {
+        sessionId: session.id,
+        kind: decision === 'approved' ? 'note.approve' : 'note.skip',
+        messages: [[nowText(new Date(this.now())), note.order_no, note.customer, note.contact, full, link, decision === 'approved' ? 'Approved' : 'Skipped']],
+      }, this.now())
+    })()
+    this.outbox.wake(device.shopId)
+    log.info('note.decided', { shop: device.shopId, session: session.id, note: noteId, decision })
+    return this.state(device)
+  }
+
+  private summary(sessionId: number): Summary {
+    const orders = this.orders(sessionId)
+    const picks = this.picks(sessionId)
+    const lines = this.lines(sessionId)
+    const session = this.db.prepare(`SELECT units FROM sessions WHERE id = ?`).get(sessionId) as { units: number }
+    const reorder = picks
+      .filter(p => p.known && p.status !== 'open' && p.reorder_at !== null)
+      .map(p => ({ item: p.item, left: p.status === 'short' ? 0 : Math.max(0, (p.sheet_on_hand ?? 0) - p.need), at: p.reorder_at as number }))
+      .filter(p => p.left <= p.at)
+      .sort((a, b) => a.left - b.left)
+      .map(p => p.item)
+    return {
+      packed: orders.filter(o => o.status === 'packed').length,
+      short: orders.filter(o => o.status === 'short').length,
+      unitsPicked: lines.reduce((n, l) => n + l.picked_now, 0),
+      unitsNeeded: session.units,
+      notesReady: (this.db.prepare(`SELECT COUNT(*) n FROM notes n JOIN orders o ON o.id = n.order_id WHERE o.session_id = ? AND n.status = 'approved'`).get(sessionId) as { n: number }).n,
+      reorder,
+    }
+  }
+
+  finish(device: Device): { summary: Summary; state: StateResponse } {
+    const session = this.requireSession(device)
+    if (session.phase !== 'packing') throw new ToteError(409, 'not_packing')
+    const summary = this.summary(session.id)
+    const picks = this.picks(session.id)
+    this.db.transaction(() => {
+      this.db.prepare(`UPDATE sessions SET phase = 'done', summary = ?, finished_at = ?, version = version + 1 WHERE id = ?`).run(JSON.stringify(summary), this.now(), session.id)
+      enqueue(this.db, device.shopId, {
+        sessionId: session.id,
+        kind: 'finish',
+        reorder: picks.filter(p => p.known && p.status !== 'open').map(p => ({ sku: p.sku, item: p.item })),
+        log: [{
+          time: nowText(new Date(this.now())), event: 'finish', sku: '', order: '', change: '',
+          detail: `${summary.packed} packed, ${summary.short} short; picked ${summary.unitsPicked} of ${summary.unitsNeeded} units; ${summary.notesReady} note${summary.notesReady === 1 ? '' : 's'} in Messages`,
+        }],
+      }, this.now())
+    })()
+    this.outbox.wake(device.shopId)
+    this.previewCache.delete(device.shopId)
+    log.info('session.finish', { shop: device.shopId, session: session.id, ...summary })
+    const state = this.state(device)
+    return { summary, state: { ...state, summary } }
+  }
+
+  // ---------- state ----------
+
+  state(device: Device): StateResponse {
+    const shop = this.shop(device.shopId)
+    const base = {
+      shop: { name: shop.s.shopName, sheetTitle: shop.sheet_title },
+      notice: this.outbox.notice(device.shopId),
+      unsaved: this.outbox.unsaved(device.shopId),
+    }
+    const session = this.sessionFor(device)
+    if (!session) {
+      return {
+        ...base, version: 0, phase: 'ready', sessionId: null,
+        counts: { picks: 0, picksDone: 0, picksOpen: 0, orders: 0, ordersHandled: 0 },
+        preview: this.previewCache.get(device.shopId)?.preview ?? null,
+        picks: [], orders: [], notes: [], summary: null,
+      }
+    }
+    const picks = this.picks(session.id)
+    const orders = this.orders(session.id)
+    const lines = this.lines(session.id)
+    const notes = this.notes(session.id)
+    const orderNo = new Map(orders.map(o => [o.id, o.order_no]))
+    const pickStatus = new Map(picks.map(p => [p.id, p.status]))
+
+    const pickViews: PickView[] = picks.map(p => ({
+      id: p.id, sku: p.sku, item: p.item, shelf: p.shelf, need: p.need, found: p.found, status: p.status,
+      sheetOnHand: p.sheet_on_hand, known: !!p.known, shortDefault: smartDefault(p.need, p.sheet_on_hand),
+      orders: lines.filter(l => l.pick_id === p.id)
+        .sort((a, b) => (orders.findIndex(o => o.id === a.order_id) - orders.findIndex(o => o.id === b.order_id)) || a.position - b.position)
+        .map(l => ({ orderNo: orderNo.get(l.order_id) ?? '', qty: l.qty - l.picked_before, got: l.picked_now })),
+    }))
+    const noteByOrder = new Map(notes.map(n => [n.order_id, n]))
+    const orderViews: OrderView[] = orders.map(o => {
+      const ls = lines.filter(l => l.order_id === o.id)
+      return {
+        id: o.id, orderNo: o.order_no, first: o.customer_first, status: o.status,
+        isShort: ls.some(l => l.pick_id !== null && pickStatus.get(l.pick_id) === 'short' && l.picked_now < l.qty - l.picked_before),
+        lines: ls.map(l => {
+          const picked = l.picked_before + l.picked_now
+          return { item: l.item, qty: l.qty, picked, short: Math.max(0, l.qty - picked) }
+        }),
+        noteId: noteByOrder.get(o.id)?.id ?? null,
+      }
+    })
+    const firstByOrder = new Map(orders.map(o => [o.id, o.customer_first]))
+    const noteViews: NoteView[] = notes.map(n => ({
+      id: n.id, orderId: n.order_id, orderNo: orderNo.get(n.order_id) ?? '',
+      message: n.status === 'drafting' ? '' : fillCustomer(n.message, firstByOrder.get(n.order_id) ?? ''),
+      status: n.status, source: n.source,
+    }))
+    const done = picks.filter(p => p.status !== 'open').length
+    return {
+      ...base,
+      version: session.version,
+      phase: session.phase,
+      sessionId: session.id,
+      counts: {
+        picks: picks.length, picksDone: done, picksOpen: picks.length - done,
+        orders: orders.length, ordersHandled: orders.filter(o => o.status !== 'open').length,
+      },
+      preview: null,
+      picks: pickViews,
+      orders: orderViews,
+      notes: noteViews,
+      summary: session.summary ? JSON.parse(session.summary) : null,
+    }
+  }
+
+  /** The ready screen: the session if this device has one, else a fresh read of the Sheet. */
+  async readyState(device: Device): Promise<StateResponse> {
+    if (!this.sessionFor(device)) await this.preview(device.shopId)
+    return this.state(device)
+  }
+
+  pickForVoice(device: Device, pickId: number): PickRow {
+    return this.pickOf(device, pickId).pick
+  }
+}

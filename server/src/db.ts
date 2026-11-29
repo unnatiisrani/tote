@@ -1,0 +1,122 @@
+import Database from 'better-sqlite3'
+
+export type DB = Database.Database
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS shops (
+  id INTEGER PRIMARY KEY,
+  sheet_id TEXT NOT NULL UNIQUE,
+  sheet_title TEXT NOT NULL DEFAULT '',
+  settings TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS devices (
+  id INTEGER PRIMARY KEY,
+  shop_id INTEGER REFERENCES shops(id),
+  token_hash TEXT UNIQUE,
+  created_at INTEGER NOT NULL,
+  last_seen_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS pairings (
+  id INTEGER PRIMARY KEY,
+  code TEXT NOT NULL UNIQUE,
+  device_id INTEGER NOT NULL REFERENCES devices(id),
+  shop_id INTEGER REFERENCES shops(id),
+  status TEXT NOT NULL DEFAULT 'waiting',
+  token_sent INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  id INTEGER PRIMARY KEY,
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
+  device_id INTEGER NOT NULL REFERENCES devices(id),
+  phase TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  units INTEGER NOT NULL DEFAULT 0,
+  summary TEXT,
+  started_at INTEGER NOT NULL,
+  finished_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS picks (
+  id INTEGER PRIMARY KEY,
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  sku TEXT NOT NULL,
+  item TEXT NOT NULL,
+  shelf TEXT NOT NULL,
+  known INTEGER NOT NULL,
+  need INTEGER NOT NULL,
+  found INTEGER,
+  status TEXT NOT NULL DEFAULT 'open',
+  sheet_on_hand INTEGER,
+  reorder_at INTEGER,
+  position INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS orders (
+  id INTEGER PRIMARY KEY,
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  order_no TEXT NOT NULL,
+  order_date TEXT NOT NULL DEFAULT '',
+  day REAL,
+  customer TEXT NOT NULL DEFAULT '',
+  customer_first TEXT NOT NULL DEFAULT '',
+  contact TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'open',
+  position INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS lines (
+  id INTEGER PRIMARY KEY,
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  pick_id INTEGER REFERENCES picks(id) ON DELETE CASCADE,
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  sku TEXT NOT NULL,
+  item TEXT NOT NULL,
+  qty INTEGER NOT NULL,
+  picked_before INTEGER NOT NULL,
+  picked_now INTEGER NOT NULL DEFAULT 0,
+  position INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notes (
+  id INTEGER PRIMARY KEY,
+  order_id INTEGER NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
+  message TEXT NOT NULL DEFAULT '',
+  source TEXT,
+  status TEXT NOT NULL DEFAULT 'drafting',
+  gen INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS outbox (
+  id INTEGER PRIMARY KEY,
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
+  session_id INTEGER,
+  job TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'waiting',
+  tries INTEGER NOT NULL DEFAULT 0,
+  next_try_at INTEGER NOT NULL,
+  last_error TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_shop ON outbox(shop_id, status, id);
+CREATE INDEX IF NOT EXISTS picks_session ON picks(session_id, position);
+CREATE INDEX IF NOT EXISTS lines_session ON lines(session_id);
+CREATE INDEX IF NOT EXISTS orders_session ON orders(session_id, position);
+`
+
+export function openDb(path: string): DB {
+  const db = new Database(path)
+  db.pragma('journal_mode = WAL')
+  db.pragma('foreign_keys = ON')
+  db.exec(SCHEMA)
+  return db
+}
+
+const RETENTION_MS = 7 * 24 * 3600 * 1000
+
+/** Deletes session data, including customer names and contacts, after 7 days. The Sheet stays the record. */
+export function purgeOld(db: DB, now = Date.now()): number {
+  const cutoff = now - RETENTION_MS
+  const res = db.prepare(
+    `DELETE FROM sessions WHERE COALESCE(finished_at, started_at) < ? AND id NOT IN (SELECT session_id FROM outbox WHERE status = 'waiting' AND session_id IS NOT NULL)`,
+  ).run(cutoff)
+  db.prepare(`DELETE FROM outbox WHERE status != 'waiting' AND created_at < ?`).run(cutoff)
+  db.prepare(`DELETE FROM pairings WHERE expires_at < ?`).run(cutoff)
+  return res.changes
+}
