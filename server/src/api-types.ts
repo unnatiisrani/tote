@@ -105,15 +105,19 @@ export interface ApiError {
 }
 
 // Routes (all JSON; Authorization: Bearer <token> except pair/*, /setup, /health)
-// POST /api/pair/start                 -> { pairingId, code, expiresAt, setupUrl } | { token, sheetTitle }
-// GET  /api/pair/status?pairingId=     -> { status: 'waiting'|'paired'|'expired', token?, sheetTitle? }
+// Every mutating POST below takes an `Idempotency-Key: <id>` header: one id per user action,
+// reused on retries of that action. A repeated id gets the saved 2xx answer, not a second action.
+// POST /api/pair/start                 -> { pairingId, pairingSecret, code, expiresAt, setupUrl } | { token, sheetTitle }
+// GET  /api/pair/status?pairingId=     (header X-Pairing-Secret: <pairingSecret>)
+//                                      -> { status: 'waiting'|'paired'|'expired', token?, sheetTitle? } | 403 { error:'forbidden' }
 // GET  /api/state                      -> StateResponse
 // POST /api/session/start              -> StateResponse | 409 { error:'busy', message:'Someone else is picking from this Sheet' }
-// POST /api/picks/:id/toggle  {to?}     -> StateResponse | 409 for a short pick
+//                                         | 409 { error:'writes_pending', message:'Sheet: N changes waiting' }
+// POST /api/picks/:id/toggle  {to?}     -> StateResponse | 409 { error:'short', message:'Hold to change the count' }
 // POST /api/picks/:id/short   {found}   -> StateResponse & { result: ShortResult }
 // POST /api/voice/count?pickId=  (raw PCM s16le 16k mono) -> { transcript, understood, count }
-// POST /api/session/pack               -> StateResponse | 409 { error:'open_picks', open }
+// POST /api/session/pack               -> StateResponse | 409 { error:'open_picks', message }
 // POST /api/orders/:id/packed          -> StateResponse
-// POST /api/notes/:id/approve          -> StateResponse
+// POST /api/notes/:id/approve          -> StateResponse | 409 { error:'drafting', message:'Drafting the note...' }
 // POST /api/notes/:id/skip             -> StateResponse
-// POST /api/session/finish             -> { summary: Summary, state: StateResponse }
+// POST /api/session/finish             -> { summary: Summary, state: StateResponse } (waits up to ~8 s for the Sheet)

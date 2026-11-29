@@ -1,4 +1,4 @@
-import type { Cell, Grid, SheetsApi } from './api.js'
+import type { Cell, Commit, Grid, SheetsApi } from './api.js'
 import { SheetError } from './api.js'
 import { HEADERS, SAMPLE, TABS } from './schema.js'
 
@@ -29,6 +29,8 @@ export class MemorySheets implements SheetsApi {
   failNext: { error: Error; times: number } | null = null
   /** Every call fails like a network error until this time (ms). */
   outageUntil = 0
+  /** The next N commits are applied, then fail as if the reply was lost on the network. */
+  loseReplies = 0
 
   private maybeFail(op: string) {
     if (Date.now() < this.outageUntil) throw new SheetError('network unreachable (simulated outage)', null, true)
@@ -48,7 +50,8 @@ export class MemorySheets implements SheetsApi {
   async meta() {
     this.calls.push({ op: 'meta', args: null })
     this.maybeFail('meta')
-    return { title: this.title, tabs: [...this.tabs.keys()] }
+    const tabs = [...this.tabs.keys()]
+    return { title: this.title, tabs, ids: Object.fromEntries(tabs.map((t, i) => [t, i])) }
   }
 
   async batchGet(_id: string, ranges: string[]) {
@@ -95,6 +98,33 @@ export class MemorySheets implements SheetsApi {
     grid.splice(last, grid.length - last, ...rows.map(r => [...r]))
   }
 
+  async commit(_id: string, change: Commit) {
+    this.calls.push({ op: 'commit', args: change })
+    this.maybeFail('commit')
+    // All or nothing, like spreadsheets.batchUpdate: check every tab first.
+    for (const c of change.cells) this.tab(c.tab)
+    for (const a of change.appends) this.tab(a.tab)
+    for (const c of change.cells) {
+      const grid = this.tab(c.tab)
+      while (grid.length < c.row) grid.push([])
+      const r = grid[c.row - 1]
+      while (r.length <= c.col) r.push('')
+      r[c.col] = c.value ?? ''
+    }
+    for (const a of change.appends) if (a.rows.length) await this.appendNow(a.tab, a.rows)
+    if (this.loseReplies > 0) {
+      this.loseReplies--
+      throw new SheetError('socket hang up (reply lost after the write landed)', null, true)
+    }
+  }
+
+  private async appendNow(tab: string, rows: Grid) {
+    const grid = this.tab(tab)
+    let last = grid.length
+    while (last > 0 && !(grid[last - 1] ?? []).some(c => c !== '' && c != null)) last--
+    grid.splice(last, grid.length - last, ...rows.map(r => [...r]))
+  }
+
   async addTabs(_id: string, titles: string[]) {
     this.calls.push({ op: 'addTabs', args: titles })
     this.maybeFail('addTabs')
@@ -104,10 +134,10 @@ export class MemorySheets implements SheetsApi {
   /** A Sheet already laid out with the sample shop. */
   static sample(): MemorySheets {
     const f = new MemorySheets()
-    f.tabs.set(TABS.stock, [HEADERS.stock, ...SAMPLE.stock.map(r => [...r])])
-    f.tabs.set(TABS.orders, [HEADERS.orders, ...SAMPLE.orders.map(r => [...r])])
-    f.tabs.set(TABS.setup, [HEADERS.setup, ...SAMPLE.setup.map(r => [...r])])
-    for (const k of ['messages', 'log', 'reorder'] as const) f.tabs.set(TABS[k], [HEADERS[k]])
+    f.tabs.set(TABS.stock, [[...HEADERS.stock], ...SAMPLE.stock.map(r => [...r])])
+    f.tabs.set(TABS.orders, [[...HEADERS.orders], ...SAMPLE.orders.map(r => [...r])])
+    f.tabs.set(TABS.setup, [[...HEADERS.setup], ...SAMPLE.setup.map(r => [...r])])
+    for (const k of ['messages', 'log', 'reorder'] as const) f.tabs.set(TABS[k], [[...HEADERS[k]]])
     return f
   }
 

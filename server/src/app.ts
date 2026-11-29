@@ -2,6 +2,7 @@ import { Hono, type Context } from 'hono'
 import { cors } from 'hono/cors'
 import { readSpokenCount, type Ai } from './ai.js'
 import { log } from './log.js'
+import type { ActionStore } from './actions.js'
 import type { Pairing } from './pairing.js'
 import { setupPage } from './setupPage.js'
 import { sheetIdFromUrl, toSheetError } from './sheet/api.js'
@@ -11,6 +12,7 @@ import { ToteError, type Device, type Tote } from './tote.js'
 export interface AppDeps {
   tote: Tote
   pairing: Pairing
+  actions: ActionStore
   ai: Ai
   transcribe: (pcm: Uint8Array) => Promise<string>
   publicBaseUrl: string
@@ -65,7 +67,8 @@ export function createApp(deps: AppDeps) {
   app.get('/api/pair/status', c => {
     const id = Number(c.req.query('pairingId'))
     if (!Number.isInteger(id)) return c.json({ error: 'bad_request' }, 400)
-    const res = pairing.status(id)
+    const res = pairing.status(id, c.req.header('x-pairing-secret') ?? '')
+    if (!res) return c.json({ error: 'forbidden' }, 403)
     if (res.token) {
       const device = pairing.authenticate(res.token)
       const title = device ? tote.state(device).shop.sheetTitle : ''
@@ -112,6 +115,38 @@ export function createApp(deps: AppDeps) {
     if (!device) return c.json({ error: 'unauthorized' }, 401)
     c.set('device', device)
     await next()
+  })
+
+  // Idempotency: the glasses send one Idempotency-Key per user action and reuse it on
+  // retries, so a repeated request gets the saved answer instead of acting twice.
+  const inflight = new Map<string, Promise<{ status: number; body: string }>>()
+  api.use('*', async (c, next) => {
+    const key = c.req.header('idempotency-key')
+    if (c.req.method !== 'POST' || !key || c.req.path.startsWith('/api/voice/')) return next()
+    const device = c.get('device')
+    if (!device) return next()
+    const saved = deps.actions.get(device.id, key)
+    const replay = (r: { status: number; body: string }) => new Response(r.body, { status: r.status, headers: { 'content-type': 'application/json' } })
+    if (saved) return replay(saved)
+    const slot = `${device.id}:${key}`
+    const running = inflight.get(slot)
+    if (running) return replay(await running)
+    let resolve!: (r: { status: number; body: string }) => void
+    inflight.set(slot, new Promise(r => { resolve = r }))
+    try {
+      await next()
+      const body = await c.res.clone().text()
+      const out = { status: c.res.status, body }
+      // Only successes are kept. Every error is raised before anything changes, and some
+      // (writes pending, another picker) clear up, so a retry should run again.
+      if (c.res.status >= 200 && c.res.status < 300) deps.actions.save(device.id, key, out)
+      resolve(out)
+    } catch (err) {
+      resolve({ status: 500, body: JSON.stringify({ error: 'internal' }) })
+      throw err
+    } finally {
+      inflight.delete(slot)
+    }
   })
 
   const dev = (c: Context<Env>) => c.get('device')
@@ -166,7 +201,7 @@ export function createApp(deps: AppDeps) {
   api.post('/orders/:id/packed', c => c.json(tote.orderPacked(dev(c), idParam(c))))
   api.post('/notes/:id/approve', c => c.json(tote.decideNote(dev(c), idParam(c), 'approved')))
   api.post('/notes/:id/skip', c => c.json(tote.decideNote(dev(c), idParam(c), 'skipped')))
-  api.post('/session/finish', c => c.json(tote.finish(dev(c))))
+  api.post('/session/finish', async c => c.json(await tote.finish(dev(c))))
 
   app.route('/api', api)
   return app

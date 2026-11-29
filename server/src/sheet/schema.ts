@@ -14,7 +14,8 @@ export const HEADERS: Record<TabKey, string[]> = {
   stock: ['SKU', 'Item', 'Shelf', 'On hand', 'Reorder at'],
   orders: ['Date', 'Order', 'Customer', 'Contact', 'SKU', 'Qty', 'Status', 'Picked', 'Note'],
   messages: ['Time', 'Order', 'Customer', 'Contact', 'Message', 'Send link', 'Status'],
-  log: ['Time', 'Session', 'Event', 'SKU', 'Order', 'Change', 'Before', 'After', 'Detail'],
+  // Op is Tote's receipt for a Sheet write: a retry that finds its Op here knows the write landed.
+  log: ['Time', 'Session', 'Event', 'SKU', 'Order', 'Change', 'Before', 'After', 'Detail', 'Op'],
   reorder: ['Time', 'SKU', 'Item', 'On hand', 'Reorder at'],
   setup: ['Key', 'Value'],
 }

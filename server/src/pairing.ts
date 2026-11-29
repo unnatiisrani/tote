@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomInt } from 'node:crypto'
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import type { DB } from './db.js'
 import type { Device } from './tote.js'
 
@@ -30,16 +30,21 @@ export class Pairing {
     return token
   }
 
-  start(): { pairingId: number; code: string; expiresAt: number } {
+  /**
+   * Starts pairing. The code is for the seller's setup form; the secret stays with the
+   * glasses that asked, and only they can collect the device token with it.
+   */
+  start(): { pairingId: number; pairingSecret: string; code: string; expiresAt: number } {
     const deviceId = this.newDevice(null)
     const expiresAt = this.now() + CODE_TTL_MS
+    const pairingSecret = randomBytes(32).toString('base64url')
     for (let attempt = 0; attempt < 20; attempt++) {
       const code = newCode()
       // Expired codes free their slot.
       this.db.prepare(`DELETE FROM pairings WHERE code = ? AND (expires_at < ? OR status != 'waiting')`).run(code, this.now())
       try {
-        const id = Number(this.db.prepare(`INSERT INTO pairings (code, device_id, status, expires_at) VALUES (?, ?, 'waiting', ?)`).run(code, deviceId, expiresAt).lastInsertRowid)
-        return { pairingId: id, code, expiresAt }
+        const id = Number(this.db.prepare(`INSERT INTO pairings (code, device_id, status, expires_at, secret_hash) VALUES (?, ?, 'waiting', ?, ?)`).run(code, deviceId, expiresAt, hashToken(pairingSecret)).lastInsertRowid)
+        return { pairingId: id, pairingSecret, code, expiresAt }
       } catch { /* code taken; try another */ }
     }
     throw new Error('could not allocate a pairing code')
@@ -50,11 +55,18 @@ export class Pairing {
     return this.issueToken(this.newDevice(shopId))
   }
 
-  status(pairingId: number): { status: 'waiting' | 'paired' | 'expired'; token?: string } {
-    const p = this.db.prepare(`SELECT * FROM pairings WHERE id = ?`).get(pairingId) as { id: number; device_id: number; status: string; token_sent: number; expires_at: number } | undefined
+  /**
+   * Pairing status for the glasses that started it. Returns null when the secret is wrong.
+   * Once paired, the token comes back; asking again with the secret before the code's
+   * expiry issues a fresh token (and retires the old one), so a lost reply can recover.
+   */
+  status(pairingId: number, secret: string): { status: 'waiting' | 'paired' | 'expired'; token?: string } | null {
+    const p = this.db.prepare(`SELECT * FROM pairings WHERE id = ?`).get(pairingId) as { id: number; device_id: number; status: string; token_sent: number; expires_at: number; secret_hash: string | null } | undefined
     if (!p) return { status: 'expired' }
+    const given = Buffer.from(hashToken(secret ?? ''))
+    if (!p.secret_hash || !timingSafeEqual(given, Buffer.from(p.secret_hash))) return null
     if (p.status === 'paired') {
-      if (p.token_sent) return { status: 'paired' }
+      if (p.expires_at < this.now()) return { status: 'paired' }
       this.db.prepare(`UPDATE pairings SET token_sent = 1 WHERE id = ?`).run(p.id)
       return { status: 'paired', token: this.issueToken(p.device_id) }
     }

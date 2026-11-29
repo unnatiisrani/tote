@@ -13,8 +13,14 @@ import { MemorySheets as FakeSheets } from '../src/sheet/memory.js'
 class FakeAi implements Ai {
   inputs: unknown[] = []
   reply: string | null = 'Hi {customer}, 1 Blue mug from order #1043 is out of stock. The rest ships today. Wait 5 days or refund it?'
+  /** When set, drafts wait for release() and answer with what they were asked about. */
+  held: (() => void)[] | null = null
   async draftNote(input: Parameters<Ai['draftNote']>[0]) {
     this.inputs.push(input)
+    if (this.held) {
+      await new Promise<void>(r => this.held!.push(r))
+      return { message: `Hi {customer}, ${input.missing.map(m => m.item).join(', ')} is short.`, source: 'claude' as const }
+    }
     return this.reply ? { message: this.reply, source: 'claude' as const } : { message: fallbackNote(input), source: 'fallback' as const }
   }
   async readCount() { return { understood: false, count: 0 } }
@@ -22,15 +28,15 @@ class FakeAi implements Ai {
 
 interface World { db: DB; sheets: FakeSheets; outbox: Outbox; tote: Tote; ai: FakeAi; pairing: Pairing; device: Device; clock: { t: number } }
 
-function world(): World {
+function world(opts: { autoRun?: boolean; finishWaitMs?: number } = {}): World {
   const db = openDb(':memory:')
   const sheets = FakeSheets.sample()
   const clock = { t: Date.UTC(2026, 10, 29, 14, 0, 0) }
   const now = () => clock.t
   const outbox = new Outbox(db, () => sheets, now)
-  outbox.wake = () => {} // tests drain the queue by hand
+  if (!opts.autoRun) outbox.wake = () => {} // tests drain the queue by hand
   const ai = new FakeAi()
-  const tote = new Tote(db, () => sheets, outbox, ai, now)
+  const tote = new Tote(db, () => sheets, outbox, ai, now, opts.finishWaitMs ?? 0)
   const pairing = new Pairing(db, now)
   db.prepare(`INSERT INTO shops (id, sheet_id, sheet_title, settings, created_at) VALUES (1, 'sheet1', 'Clay & Co. stock', '{"shopName":"Clay & Co.","signOff":"Kavya, Clay & Co.","restockPromise":"within 5 days","countryCode":"91"}', 0)`).run()
   const token = pairing.pairDirect(1)
@@ -144,7 +150,7 @@ describe('a packing session against the Sheet', () => {
     expect(msg[6]).toBe('Approved')
 
     // Finish: summary on the lens, Reorder gets Blue mug and Jute tote bag.
-    const fin = w.tote.finish(w.device)
+    const fin = await w.tote.finish(w.device)
     expect(fin.summary).toEqual({ packed: 5, short: 1, unitsPicked: 16, unitsNeeded: 17, notesReady: 1, reorder: ['Blue mug', 'Jute tote bag'] })
     await drain(w)
     expect(w.sheets.rows(TABS.reorder).map(r => [r[1], r[3]])).toEqual([['BAG-JUT', 1], ['MUG-BLU', 0]])
@@ -197,17 +203,143 @@ describe('a packing session against the Sheet', () => {
     expect(w.outbox.unsaved(1).waiting).toBe(0)
   })
 
-  it('never applies a stock change twice when the append after it fails', async () => {
+  it('never applies a stock change twice when the reply to a landed write is lost', async () => {
     await w.tote.startSession(w.device)
     w.tote.togglePick(w.device, pickBySku(w, 'BAG-JUT').id)
-    const orig = w.sheets.append.bind(w.sheets)
-    let fail = true
-    w.sheets.append = async (...a) => { if (fail) { fail = false; throw new SheetError('boom', 503, true) } return orig(...a) }
+    w.sheets.loseReplies = 1
     expect(await w.outbox.runOnce(1)).toBe('retry')
-    expect(onHand(w, 'BAG-JUT')).toBe(1)
-    expect(await w.outbox.runOnce(1)).toBe('done')
+    expect(onHand(w, 'BAG-JUT')).toBe(1) // the write landed
+    expect(await w.outbox.runOnce(1)).toBe('done') // the retry finds its receipt
     expect(onHand(w, 'BAG-JUT')).toBe(1)
     expect(w.sheets.rows(TABS.log).filter(r => r[2] === 'pick')).toHaveLength(1)
+    // An undo after that still restores what the pick took, read back from its Log row.
+    w.tote.togglePick(w.device, pickBySku(w, 'BAG-JUT').id)
+    await drain(w)
+    expect(onHand(w, 'BAG-JUT')).toBe(4)
+  })
+
+  it('undoes only the stock a clamped pick actually took, keeping a restock in between', async () => {
+    await w.tote.startSession(w.device)
+    const g = w.sheets.tab(TABS.stock)
+    const c = w.sheets.col(TABS.stock, 'On hand')
+    const row = g.findIndex(r => r[0] === 'BAG-JUT')
+    g[row][c] = 1
+    const jute = pickBySku(w, 'BAG-JUT')
+    w.tote.togglePick(w.device, jute.id) // takes 3 from 1: held at 0
+    await drain(w)
+    expect(onHand(w, 'BAG-JUT')).toBe(0)
+    w.tote.togglePick(w.device, jute.id) // undo gives back 1, not 3
+    await drain(w)
+    expect(onHand(w, 'BAG-JUT')).toBe(1)
+    w.tote.togglePick(w.device, jute.id) // 1 -> 0 again
+    await drain(w)
+    g[row][c] = 15 // the seller restocks
+    w.tote.togglePick(w.device, jute.id)
+    await drain(w)
+    expect(onHand(w, 'BAG-JUT')).toBe(16)
+  })
+
+  it("leaves a closed row with the same Order and SKU alone, and restores duplicate rows' Picked on undo", async () => {
+    const g = w.sheets.tab(TABS.orders)
+    // A closed #1044 row from an earlier session, above the open one.
+    g.splice(1, 0, ['2026-11-20', '#1044', 'Kabir Shah', '+91 00000 00004', 'BAG-JUT', 1, 'Packed', 1, ''])
+    // #1045 gets a second open White mug row that already has 1 picked.
+    g.push(['2026-11-29', '#1045', 'Isha Menon', 'isha@example.com', 'MUG-WHT', 2, '', 1, ''])
+    await w.tote.startSession(w.device)
+    const mugW = pickBySku(w, 'MUG-WHT')
+    expect(mugW.need).toBe(3)
+    w.tote.togglePick(w.device, pickBySku(w, 'BAG-JUT').id)
+    w.tote.togglePick(w.device, mugW.id)
+    await drain(w)
+    const o = w.sheets.col(TABS.orders, 'Order'), sk = w.sheets.col(TABS.orders, 'SKU'), pk = w.sheets.col(TABS.orders, 'Picked'), st = w.sheets.col(TABS.orders, 'Status')
+    const bags = w.sheets.rows(TABS.orders).filter(r => r[o] === '#1044')
+    expect(bags.map(r => [r[st], r[pk]])).toEqual([['Packed', 1], ['', 2]])
+    const whites = () => w.sheets.rows(TABS.orders).filter(r => r[o] === '#1045' && r[sk] === 'MUG-WHT').map(r => r[pk])
+    expect(whites()).toEqual([2, 2])
+    w.tote.togglePick(w.device, mugW.id)
+    await drain(w)
+    expect(whites()).toEqual(['', 1])
+  })
+
+  it('maps Log rows to the Log tab as the seller arranged it', async () => {
+    const log = w.sheets.tab(TABS.log)
+    const h = log[0] as string[]
+    ;[h[2], h[3]] = [h[3], h[2]] // swap Event and SKU
+    await w.tote.startSession(w.device)
+    w.tote.togglePick(w.device, pickBySku(w, 'BAG-JUT').id)
+    await drain(w)
+    const row = w.sheets.rows(TABS.log).at(-1)!
+    expect(row[2]).toBe('BAG-JUT')
+    expect(row[3]).toBe('pick')
+  })
+
+  it('refuses a new session while the last one has Sheet writes waiting', async () => {
+    await w.tote.startSession(w.device)
+    w.tote.togglePick(w.device, pickBySku(w, 'BAG-JUT').id)
+    w.db.prepare(`UPDATE sessions SET phase = 'done'`).run()
+    await expect(w.tote.startSession(w.device)).rejects.toMatchObject({ status: 409, code: 'writes_pending', lens: 'Sheet: 1 change waiting' })
+    await drain(w)
+    const s = await w.tote.startSession(w.device)
+    expect(s.picks.find(p => p.sku === 'BAG-JUT')).toBeUndefined()
+  })
+
+  it('lets only one of two simultaneous starts open a session', async () => {
+    const other = w.pairing.authenticate(w.pairing.pairDirect(1))!
+    const res = await Promise.allSettled([w.tote.startSession(w.device), w.tote.startSession(other)])
+    expect(res.filter(r => r.status === 'fulfilled')).toHaveLength(1)
+    expect(res.find(r => r.status === 'rejected')).toMatchObject({ reason: { status: 409, code: 'busy' } })
+    expect((w.db.prepare(`SELECT COUNT(*) n FROM sessions WHERE phase = 'picking'`).get() as { n: number }).n).toBe(1)
+  })
+
+  it('keeps a note tied to the current shortage when an old draft comes back late', async () => {
+    w.ai.held = []
+    await w.tote.startSession(w.device)
+    const mug = pickBySku(w, 'MUG-BLU')
+    const towel = pickBySku(w, 'TWL-STR')
+    w.tote.shortPick(w.device, mug.id, 0) // #1041 short on Blue mug: draft A starts
+    w.tote.shortPick(w.device, mug.id, 2) // recount: #1041 no longer short, its note goes
+    w.tote.shortPick(w.device, towel.id, 1) // #1041 short on the towel: draft B starts
+    const [, , releaseB] = w.ai.held
+    const releaseA = w.ai.held[0]
+    releaseB() // B first, then the stale A
+    await Promise.resolve()
+    releaseA()
+    for (const r of w.ai.held) r()
+    await Promise.all([...w.tote.drafts])
+    const note = w.tote.state(w.device).notes.find(n => n.orderNo === '#1041')!
+    expect(note.message).toBe('Hi Meera, Striped tea towel is short.')
+  })
+
+  it('finishes a draft that was in flight when the server restarted', async () => {
+    w.ai.held = []
+    await w.tote.startSession(w.device)
+    w.tote.shortPick(w.device, pickBySku(w, 'MUG-BLU').id, 2)
+    expect(w.tote.state(w.device).notes[0].status).toBe('drafting')
+    // A new process: same database, the old draft promise is gone.
+    const ai = new FakeAi()
+    const fresh = new Tote(w.db, () => w.sheets, w.outbox, ai, () => w.clock.t, 0)
+    expect(fresh.resumeDrafts()).toBe(1)
+    await Promise.all([...fresh.drafts])
+    expect(fresh.state(w.device).notes[0].status).toBe('ready')
+  })
+
+  it('shows on the lens the Reorder list the Sheet got at Finish', async () => {
+    const v = world({ autoRun: true, finishWaitMs: 3000 })
+    await v.tote.startSession(v.device)
+    for (const p of v.tote.state(v.device).picks) {
+      if (p.sku === 'MUG-BLU') v.tote.shortPick(v.device, p.id, 2)
+      else v.tote.togglePick(v.device, p.id, 'picked')
+    }
+    await Promise.all([...v.tote.drafts])
+    for (let i = 0; i < 100 && v.outbox.unsaved(1).waiting; i++) await new Promise(r => setTimeout(r, 5))
+    // The seller restocks the totes before Finish.
+    const g = v.sheets.tab(TABS.stock)
+    g[g.findIndex(r => r[0] === 'BAG-JUT')][v.sheets.col(TABS.stock, 'On hand')] = 15
+    v.tote.startPacking(v.device)
+    for (const o of v.tote.state(v.device).orders) v.tote.orderPacked(v.device, o.id)
+    const fin = await v.tote.finish(v.device)
+    expect(fin.summary.reorder).toEqual(['Blue mug'])
+    expect(v.sheets.rows(TABS.reorder).map(r => r[1])).toEqual(['MUG-BLU'])
   })
 
   it('fails only the job whose key went missing, and goes on with the next', async () => {
@@ -301,7 +433,26 @@ describe('setup', () => {
     expect(f.rows('Stock')).toHaveLength(8)
     expect(f.rows('Orders')).toHaveLength(12)
     expect(res.settings).toEqual({ shopName: 'Clay & Co.', signOff: 'Kavya, Clay & Co.', restockPromise: 'within 5 days', countryCode: '91' })
-    expect(f.tab('Log')[0]).toEqual(['Time', 'Session', 'Event', 'SKU', 'Order', 'Change', 'Before', 'After', 'Detail'])
+    expect(f.tab('Log')[0]).toEqual(['Time', 'Session', 'Event', 'SKU', 'Order', 'Change', 'Before', 'After', 'Detail', 'Op'])
+  })
+
+  it('repairs tabs left empty by an interrupted setup', async () => {
+    const f = new FakeSheets()
+    for (const t of ['Stock', 'Orders', 'Messages', 'Log', 'Reorder', 'Setup']) f.tabs.set(t, [])
+    const res = await prepareSheet(f, 'id', { sample: false })
+    expect(res.createdTabs).toEqual([])
+    expect(f.tab('Stock')[0]).toEqual(['SKU', 'Item', 'Shelf', 'On hand', 'Reorder at'])
+    expect(f.tab('Orders')[0]).toEqual(['Date', 'Order', 'Customer', 'Contact', 'SKU', 'Qty', 'Status', 'Picked', 'Note'])
+    expect(f.tab('Log')[0].at(-1)).toBe('Op')
+    expect(res.settings.shopName).toBe('My shop')
+  })
+
+  it('adds the Op column to a Log tab made before it existed', async () => {
+    const f = FakeSheets.sample()
+    f.tabs.set('Log', [['Time', 'Session', 'Event', 'SKU', 'Order', 'Change', 'Before', 'After', 'Detail'], ['t', 'S1', 'pick', 'X', '#1', '-1', 2, 1, '']])
+    await prepareSheet(f, 'id', { sample: false })
+    expect(f.tab('Log')[0]).toEqual([...['Time', 'Session', 'Event', 'SKU', 'Order', 'Change', 'Before', 'After', 'Detail'], 'Op'])
+    expect(f.tab('Log')[1][2]).toBe('pick')
   })
 
   it("adds missing tabs and columns without touching the seller's rows", async () => {

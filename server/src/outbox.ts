@@ -1,13 +1,24 @@
+import { randomBytes } from 'node:crypto'
 import type { DB } from './db.js'
 import { log } from './log.js'
-import { SheetError, toSheetError, type Cell, type Grid, type SheetsApi } from './sheet/api.js'
-import { readOrders, readStock, skuKey } from './sheet/read.js'
-import { cellRange, norm, quoteTab, TABS } from './sheet/schema.js'
+import { SheetError, toSheetError, type Cell, type CellWrite, type Commit, type Grid, type SheetsApi } from './sheet/api.js'
+import { HeaderError, isOpen, readOrders, readStock, skuKey, toNumber } from './sheet/read.js'
+import { HEADERS, mapHeaders, norm, quoteTab, TABS } from './sheet/schema.js'
 
-export interface StockOp { sku: string; delta?: number; set?: number }
-export interface OrderOp { orderNo: string; sku: string; picked?: number | ''; status?: string; note?: string }
+/**
+ * A stock change. `delta` adds to the value read when the job runs; `set` replaces it;
+ * `undoOf` reverses exactly what an earlier job's change on this SKU actually did.
+ */
+export interface StockOp { sku: string; delta?: number; set?: number; undoOf?: string }
+
+/**
+ * A change to an order's open rows for one SKU, found by Order and SKU when the job runs.
+ * `add` adds units to Picked (spread over duplicate rows by their Qty); `undoOf` takes back
+ * exactly what an earlier job added; `status` goes on every open row; `note` on the first.
+ */
+export interface OrderOp { orderNo: string; sku: string; add?: number; undoOf?: string; status?: string; note?: string }
+
 export interface LogEntry {
-  time: string
   event: string
   sku: string
   order: string
@@ -17,21 +28,34 @@ export interface LogEntry {
   stockSku?: string
 }
 
-/** One unit of Sheet work. Written in the same transaction as the state change it records. */
+/** One unit of Sheet work, written in the same SQLite transaction as the state change it records. */
 export interface Job {
+  /** Random id. It goes in the Log row's Op column, in the same atomic write as the changes. */
+  op: string
   sessionId: number | null
   kind: string
+  time: string
   stock?: StockOp[]
   orders?: OrderOp[]
-  log?: LogEntry[]
-  messages?: Grid
+  /** At least one row: the first carries the receipt. */
+  log: LogEntry[]
+  /** Rows for Messages, keyed by its header names. */
+  messages?: Record<string, Cell>[]
   /** SKUs to check against Reorder at when the job runs. */
   reorder?: { sku: string; item: string }[]
-  /** Progress, so a retry never applies a stock change twice. */
-  progress?: { updated?: boolean; logRows?: Grid; reorderRows?: Grid; appended?: string[] }
 }
 
-/** Fails only this job: a key the job needs isn't in the Sheet anymore. */
+/** What a job actually did, kept so an undo can reverse it and Finish can report it. */
+export interface JobResult {
+  stock: Record<string, { before: number; after: number; held: boolean }>
+  /** `${orderNo}|${skuKey}` to the units added to each matching open row, in row order. */
+  picked: Record<string, number[]>
+  reorder: { sku: string; item: string; onHand: number }[]
+  /** True when a retry found the job's receipt instead of writing again. */
+  fromReceipt?: boolean
+}
+
+/** Fails only this job: a key or column it needs isn't in the Sheet any more. */
 export class KeyMissing extends Error {}
 
 const DELAYS = [1, 2, 4, 8, 16, 32]
@@ -49,78 +73,206 @@ export function nowText(d = new Date()): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
 }
 
-export function enqueue(db: DB, shopId: number, job: Job, now = Date.now()): number {
+export function newOp(): string {
+  return randomBytes(6).toString('hex')
+}
+
+export function enqueue(db: DB, shopId: number, job: Omit<Job, 'op'> & { op?: string }, now = Date.now()): { id: number; op: string } {
+  const op = job.op ?? newOp()
+  const full: Job = { ...job, op }
   const res = db.prepare(
-    `INSERT INTO outbox (shop_id, session_id, job, status, tries, next_try_at, created_at) VALUES (?, ?, ?, 'waiting', 0, ?, ?)`,
-  ).run(shopId, job.sessionId, JSON.stringify(job), now, now)
-  return Number(res.lastInsertRowid)
+    `INSERT INTO outbox (shop_id, session_id, op, job, status, tries, next_try_at, created_at) VALUES (?, ?, ?, ?, 'waiting', 0, ?, ?)`,
+  ).run(shopId, job.sessionId, op, JSON.stringify(full), now, now)
+  return { id: Number(res.lastInsertRowid), op }
+}
+
+const pickedKey = (orderNo: string, sku: string) => `${norm(orderNo)}|${skuKey(sku)}`
+
+/** The earlier job an undo refers to: what it asked for, and what it did. */
+export interface JobRef { job: Job; result: JobResult | null; status: string }
+
+export interface SheetView {
+  stock: Grid | null
+  orders: Grid | null
+  logHeader: Cell[]
+  messagesHeader: Cell[]
+  reorderHeader: Cell[]
+}
+
+/** Builds a row for an append tab from values keyed by its canonical header names, using the tab's current header order. */
+export function rowFor(header: Cell[], canonical: string[], values: Record<string, Cell>): Cell[] {
+  const cols = header.length ? mapHeaders(header, canonical) : Object.fromEntries(canonical.map((h, i) => [h, i]))
+  const width = Math.max(header.length, ...Object.values(cols).map(i => i + 1), 0)
+  const row: Cell[] = Array(width).fill('')
+  for (const [name, v] of Object.entries(values)) {
+    const i = cols[name]
+    if (i !== undefined) row[i] = v
+  }
+  return row
+}
+
+/** Spreads units over rows: adding fills each row up to its Qty in row order; taking back empties from the last row. */
+export function spread(rows: { qty: number; picked: number }[], amount: number): number[] {
+  const incs = rows.map(() => 0)
+  if (!rows.length || amount === 0) return incs
+  let left = Math.abs(amount)
+  if (amount > 0) {
+    rows.forEach((r, i) => {
+      const take = i === rows.length - 1 ? left : Math.min(left, Math.max(0, r.qty - r.picked))
+      incs[i] = take
+      left -= take
+    })
+  } else {
+    for (let i = rows.length - 1; i >= 0 && left > 0; i--) {
+      const take = Math.min(left, rows[i].picked)
+      incs[i] = -take
+      left -= take
+    }
+  }
+  return incs
 }
 
 /**
- * Computes every cell write for a job against the values read in the same job.
- * Rows are found by key at write time, never by remembered row numbers.
+ * Computes every cell write and appended row for a job against the values read in the
+ * same run. Rows are found by key when the job runs, never by remembered row numbers.
  */
-export function planWrites(job: Job, stockGrid: Grid | null, ordersGrid: Grid | null, sessionLabel: string) {
-  const data: { range: string; values: Grid }[] = []
-  const stockResult = new Map<string, { before: number; after: number; held: boolean }>()
+export function planWrites(job: Job, view: SheetView, sessionLabel: string, ref: (op: string) => JobRef | null): { commit: Commit; result: JobResult } {
+  const cells: CellWrite[] = []
+  const result: JobResult = { stock: {}, picked: {}, reorder: [] }
+
+  let stockRows: ReturnType<typeof readStock> | null = null
+  try {
+    if (view.stock) stockRows = readStock(view.stock)
+  } catch (err) {
+    if (err instanceof HeaderError) throw new KeyMissing(`Sheet changed: ${err.message.replace(/^Stock has no (.+) column$/, '$1 missing')}`)
+    throw err
+  }
 
   if (job.stock?.length) {
-    if (!stockGrid) throw new Error('stock not read')
-    const { cols, rows } = readStock(stockGrid)
+    if (!stockRows) throw new Error('stock not read')
     const current = new Map<number, number>()
     for (const op of job.stock) {
-      const row = rows.find(r => r.key === skuKey(op.sku))
+      const key = skuKey(op.sku)
+      const row = stockRows.rows.find(r => r.key === key)
       if (!row) throw new KeyMissing(`Sheet changed: ${op.sku} not found`)
       const before = current.get(row.row) ?? row.onHand
-      let after = op.set !== undefined ? op.set : before + (op.delta ?? 0)
+      let after: number
+      if (op.set !== undefined) after = op.set
+      else if (op.undoOf) {
+        const r = ref(op.undoOf)
+        const applied = r?.result?.stock[key]
+        const reverse = applied ? applied.before - applied.after
+          : !r || r.status === 'failed' ? 0
+          : -(r.job.stock?.find(s => skuKey(s.sku) === key)?.delta ?? 0)
+        after = before + reverse
+      } else after = before + (op.delta ?? 0)
       const held = after < 0
       if (held) after = 0
       current.set(row.row, after)
-      const prev = stockResult.get(skuKey(op.sku))
-      stockResult.set(skuKey(op.sku), { before: prev?.before ?? before, after, held: held || !!prev?.held })
-      data.push({ range: cellRange(TABS.stock, cols.onHand, row.row), values: [[after]] })
+      const prev = result.stock[key]
+      result.stock[key] = { before: prev?.before ?? before, after, held: held || !!prev?.held }
+      cells.push({ tab: TABS.stock, row: row.row, col: stockRows.cols.onHand, value: after })
     }
   }
 
   if (job.orders?.length) {
-    if (!ordersGrid) throw new Error('orders not read')
-    const { cols, rows } = readOrders(ordersGrid)
+    if (!view.orders) throw new Error('orders not read')
+    let parsed
+    try {
+      parsed = readOrders(view.orders)
+    } catch (err) {
+      if (err instanceof HeaderError) throw new KeyMissing(`Sheet changed: ${err.message.replace(/^Orders has no (.+) column$/, '$1 missing')}`)
+      throw err
+    }
+    const { cols, rows } = parsed
     for (const op of job.orders) {
-      const matches = rows.filter(r => norm(r.orderNo) === norm(op.orderNo) && r.key === skuKey(op.sku)).sort((a, b) => a.row - b.row)
+      // Only open rows: a closed row that shares the Order and SKU is the seller's, not this session's.
+      const matches = rows.filter(r => isOpen(r) && norm(r.orderNo) === norm(op.orderNo) && r.key === skuKey(op.sku)).sort((a, b) => a.row - b.row)
       if (!matches.length) throw new KeyMissing(`Sheet changed: ${op.orderNo} not found`)
-      const first = matches[0]
-      if (op.picked !== undefined) {
-        if (cols.picked === undefined) throw new KeyMissing('Sheet changed: no Picked column')
-        data.push({ range: cellRange(TABS.orders, cols.picked, first.row), values: [[op.picked]] })
+      const pk = pickedKey(op.orderNo, op.sku)
+      let incs: number[] | null = null
+      if (op.add !== undefined) incs = spread(matches, op.add)
+      else if (op.undoOf) {
+        const r = ref(op.undoOf)
+        const done = r?.result?.picked[pk]
+        if (done) {
+          incs = matches.map((m, i) => -Math.min(m.picked, done[i] ?? 0))
+        } else if (r && r.status !== 'failed') {
+          const added = r.job.orders?.find(o => pickedKey(o.orderNo, o.sku) === pk)?.add ?? 0
+          incs = spread(matches, -added)
+        } else incs = matches.map(() => 0)
+      }
+      if (incs) {
+        if (cols.picked === undefined) throw new KeyMissing('Sheet changed: Picked missing')
+        result.picked[pk] = incs
+        matches.forEach((m, i) => {
+          if (!incs![i]) return
+          const after = Math.max(0, m.picked + incs![i])
+          cells.push({ tab: TABS.orders, row: m.row, col: cols.picked!, value: after > 0 ? after : '' })
+        })
       }
       if (op.status !== undefined) {
-        if (cols.status === undefined) throw new KeyMissing('Sheet changed: no Status column')
-        for (const m of matches) data.push({ range: cellRange(TABS.orders, cols.status, m.row), values: [[op.status]] })
+        if (cols.status === undefined) throw new KeyMissing('Sheet changed: Status missing')
+        for (const m of matches) cells.push({ tab: TABS.orders, row: m.row, col: cols.status, value: op.status })
       }
       if (op.note !== undefined) {
-        if (cols.note === undefined) throw new KeyMissing('Sheet changed: no Note column')
-        data.push({ range: cellRange(TABS.orders, cols.note, first.row), values: [[op.note]] })
+        if (cols.note === undefined) throw new KeyMissing('Sheet changed: Note missing')
+        cells.push({ tab: TABS.orders, row: matches[0].row, col: cols.note, value: op.note })
       }
     }
   }
 
-  const logRows: Grid = (job.log ?? []).map(e => {
-    const s = e.stockSku ? stockResult.get(skuKey(e.stockSku)) : undefined
+  const logRows: Grid = job.log.map(e => {
+    const s = e.stockSku ? result.stock[skuKey(e.stockSku)] : undefined
     const detail = s?.held ? `${e.detail}${e.detail ? '; ' : ''}held at 0` : e.detail
-    return [e.time, sessionLabel, e.event, e.sku, e.order, e.change, s ? s.before : '', s ? s.after : '', detail] as Cell[]
+    return rowFor(view.logHeader, HEADERS.log, {
+      Time: job.time, Session: sessionLabel, Event: e.event, SKU: e.sku, Order: e.order, Change: e.change,
+      Before: s ? s.before : '', After: s ? s.after : '', Detail: detail, Op: job.op,
+    })
   })
 
   const reorderRows: Grid = []
-  if (job.reorder?.length && stockGrid) {
-    const { rows } = readStock(stockGrid)
+  if (job.reorder?.length && stockRows) {
     for (const r of job.reorder) {
-      const row = rows.find(x => x.key === skuKey(r.sku))
+      const row = stockRows.rows.find(x => x.key === skuKey(r.sku))
       if (!row || row.reorderAt === null) continue
-      const onHand = stockResult.get(row.key)?.after ?? row.onHand
-      if (onHand <= row.reorderAt) reorderRows.push([nowText(), row.sku, row.item, onHand, row.reorderAt])
+      const onHand = result.stock[row.key]?.after ?? row.onHand
+      if (onHand <= row.reorderAt) {
+        result.reorder.push({ sku: row.sku, item: row.item, onHand })
+        reorderRows.push(rowFor(view.reorderHeader, HEADERS.reorder, { Time: job.time, SKU: row.sku, Item: row.item, 'On hand': onHand, 'Reorder at': row.reorderAt }))
+      }
     }
   }
-  return { data, logRows, reorderRows }
+  const messageRows: Grid = (job.messages ?? []).map(m => rowFor(view.messagesHeader, HEADERS.messages, m))
+
+  return {
+    commit: {
+      cells,
+      appends: [
+        { tab: TABS.log, rows: logRows },
+        { tab: TABS.messages, rows: messageRows },
+        { tab: TABS.reorder, rows: reorderRows },
+      ].filter(a => a.rows.length),
+    },
+    result,
+  }
+}
+
+/** Looks for the job's receipt (its Op in the Log tab), and rebuilds what it did from that Log row. */
+export function findReceipt(job: Job, logGrid: Grid): JobResult | null {
+  const header = logGrid[0] ?? []
+  const cols = mapHeaders(header, HEADERS.log)
+  if (cols['Op'] === undefined) return null
+  const rows = logGrid.slice(1).filter(r => String(r?.[cols['Op']] ?? '') === job.op)
+  if (!rows.length) return null
+  const result: JobResult = { stock: {}, picked: {}, reorder: [], fromReceipt: true }
+  for (const r of rows) {
+    const sku = String(r[cols['SKU']] ?? '')
+    const before = toNumber(r[cols['Before']])
+    const after = toNumber(r[cols['After']])
+    if (sku && before !== null && after !== null) result.stock[skuKey(sku)] = { before, after, held: false }
+  }
+  return result
 }
 
 export interface Notice { text: string; until: number }
@@ -136,7 +288,7 @@ export class Outbox {
 
   constructor(private db: DB, private sheets: () => SheetsApi, private now = () => Date.now()) {}
 
-  /** Starts a worker for every shop with waiting jobs. */
+  /** Starts a worker for every shop with waiting jobs, e.g. after a restart. */
   resumeAll() {
     const shops = this.db.prepare(`SELECT DISTINCT shop_id FROM outbox WHERE status = 'waiting'`).all() as { shop_id: number }[]
     for (const s of shops) this.wake(s.shop_id)
@@ -164,6 +316,27 @@ export class Outbox {
     if (!n) return null
     if (n.until < this.now()) { this.notices.delete(shopId); return null }
     return n.text
+  }
+
+  /** The job's status and result once it has run. */
+  jobState(id: number): { status: string; result: JobResult | null } | null {
+    const r = this.db.prepare(`SELECT status, result FROM outbox WHERE id = ?`).get(id) as { status: string; result: string | null } | undefined
+    return r ? { status: r.status, result: r.result ? JSON.parse(r.result) : null } : null
+  }
+
+  /** Waits until the job has run (done or failed), up to `ms`. */
+  async waitFor(id: number, ms: number): Promise<{ status: string; result: JobResult | null } | null> {
+    const until = this.now() + ms
+    for (;;) {
+      const s = this.jobState(id)
+      if (!s || s.status !== 'waiting' || this.now() >= until) return s
+      await new Promise(r => setTimeout(r, 150))
+    }
+  }
+
+  private ref(op: string): JobRef | null {
+    const r = this.db.prepare(`SELECT job, result, status FROM outbox WHERE op = ?`).get(op) as { job: string; result: string | null; status: string } | undefined
+    return r ? { job: JSON.parse(r.job), result: r.result ? JSON.parse(r.result) : null, status: r.status } : null
   }
 
   private setNotice(shopId: number, text: string, ms: number) {
@@ -203,75 +376,61 @@ export class Outbox {
     if (!row) return 'empty'
     const job = JSON.parse(row.job) as Job
     const started = this.now()
-    const fields = { shop: shopId, session: row.session_id, job: row.id, kind: job.kind }
+    const fields = { shop: shopId, session: row.session_id, job: row.id, op: job.op, kind: job.kind }
     try {
-      await this.execute(row.id, row.sheet_id, job)
-      this.db.prepare(`UPDATE outbox SET status = 'done', last_error = NULL WHERE id = ?`).run(row.id)
+      const result = await this.execute(row.sheet_id, job)
+      this.db.prepare(`UPDATE outbox SET status = 'done', result = ?, last_error = NULL WHERE id = ?`).run(JSON.stringify(result), row.id)
       const n = this.notices.get(shopId)
       if (n && !n.text.startsWith('Sheet changed')) this.notices.delete(shopId)
-      log.info('job.done', { ...fields, tries: row.tries + 1, ms: this.now() - started })
+      log.info('job.done', { ...fields, tries: row.tries + 1, receipt: !!result.fromReceipt, ms: this.now() - started })
       this.onChange(shopId)
       return 'done'
     } catch (err) {
-      if (err instanceof KeyMissing) {
-        this.db.prepare(`UPDATE outbox SET status = 'failed', tries = tries + 1, last_error = ? WHERE id = ?`).run(err.message, row.id)
-        this.setNotice(shopId, err.message, 30000)
-        log.warn('job.failed', { ...fields, error: err.message, ms: this.now() - started })
+      const e = err instanceof KeyMissing ? err : toSheetError(err)
+      if (e instanceof KeyMissing || (e instanceof SheetError && !e.retryable)) {
+        const text = e instanceof KeyMissing ? e.message : 'Sheet changed: check the tabs'
+        this.db.prepare(`UPDATE outbox SET status = 'failed', tries = tries + 1, last_error = ? WHERE id = ?`).run(`${e.message}`.slice(0, 500), row.id)
+        this.setNotice(shopId, text, 30000)
+        log.warn('job.failed', { ...fields, error: e.message, ms: this.now() - started })
         this.onChange(shopId)
         return 'failed'
       }
-      const e = err instanceof SheetError ? err : toSheetError(err)
       const tries = row.tries + 1
       const next = this.now() + backoffMs(tries)
       this.db.prepare(`UPDATE outbox SET tries = ?, next_try_at = ?, last_error = ? WHERE id = ?`).run(tries, next, `${e.status ?? 'network'}: ${e.message}`.slice(0, 500), row.id)
-      const text = e.status === 403 ? 'Share the Sheet with Tote again' : 'Sheet not reachable. Retrying'
-      this.setNotice(shopId, text, 120000)
+      this.setNotice(shopId, e.status === 403 ? 'Share the Sheet with Tote again' : 'Sheet not reachable. Retrying', 120000)
       log.warn('job.retry', { ...fields, tries, status: e.status, error: e.message, ms: this.now() - started })
       this.onChange(shopId)
       return 'retry'
     }
   }
 
-  private saveProgress(id: number, job: Job) {
-    this.db.prepare(`UPDATE outbox SET job = ? WHERE id = ?`).run(JSON.stringify(job), id)
-  }
-
-  private async execute(id: number, sheetId: string, job: Job) {
+  /**
+   * One read and one atomic write. If the job's receipt is already in the Log (an earlier
+   * try landed but its reply was lost), the job is done and nothing is written again.
+   */
+  private async execute(sheetId: string, job: Job): Promise<JobResult> {
     const api = this.sheets()
-    job.progress ??= {}
-    const p = job.progress
-    if (!p.updated) {
-      const needStock = !!(job.stock?.length || job.reorder?.length)
-      const needOrders = !!job.orders?.length
-      const ranges: string[] = []
-      if (needStock) ranges.push(`${quoteTab(TABS.stock)}!A1:Z`)
-      if (needOrders) ranges.push(`${quoteTab(TABS.orders)}!A1:Z`)
-      let stockGrid: Grid | null = null
-      let ordersGrid: Grid | null = null
-      if (ranges.length) {
-        const grids = await api.batchGet(sheetId, ranges)
-        if (needStock) stockGrid = grids.shift() ?? []
-        if (needOrders) ordersGrid = grids.shift() ?? []
-      }
-      const sessionLabel = job.sessionId ? `S${job.sessionId}` : ''
-      const { data, logRows, reorderRows } = planWrites(job, stockGrid, ordersGrid, sessionLabel)
-      await api.batchUpdate(sheetId, data)
-      p.updated = true
-      p.logRows = logRows
-      p.reorderRows = reorderRows
-      p.appended = []
-      this.saveProgress(id, job)
+    const needStock = !!(job.stock?.length || job.reorder?.length)
+    const needOrders = !!job.orders?.length
+    const ranges = [`${quoteTab(TABS.log)}!A1:Z`]
+    if (job.messages?.length) ranges.push(`${quoteTab(TABS.messages)}!A1:Z1`)
+    if (job.reorder?.length) ranges.push(`${quoteTab(TABS.reorder)}!A1:Z1`)
+    if (needStock) ranges.push(`${quoteTab(TABS.stock)}!A1:Z`)
+    if (needOrders) ranges.push(`${quoteTab(TABS.orders)}!A1:Z`)
+    const grids = await api.batchGet(sheetId, ranges)
+    const logGrid = grids.shift() ?? []
+    const receipt = findReceipt(job, logGrid)
+    if (receipt) return receipt
+    const view: SheetView = {
+      logHeader: logGrid[0] ?? [],
+      messagesHeader: job.messages?.length ? (grids.shift() ?? [])[0] ?? [] : [],
+      reorderHeader: job.reorder?.length ? (grids.shift() ?? [])[0] ?? [] : [],
+      stock: needStock ? grids.shift() ?? [] : null,
+      orders: needOrders ? grids.shift() ?? [] : null,
     }
-    const appends: [string, Grid][] = [
-      [TABS.log, p.logRows ?? []],
-      [TABS.messages, job.messages ?? []],
-      [TABS.reorder, p.reorderRows ?? []],
-    ]
-    for (const [tab, rows] of appends) {
-      if (!rows.length || p.appended?.includes(tab)) continue
-      await api.append(sheetId, tab, rows)
-      p.appended = [...(p.appended ?? []), tab]
-      this.saveProgress(id, job)
-    }
+    const { commit, result } = planWrites(job, view, job.sessionId ? `S${job.sessionId}` : '', op => this.ref(op))
+    await api.commit(sheetId, commit)
+    return result
   }
 }

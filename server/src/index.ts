@@ -1,4 +1,5 @@
 import { serve } from '@hono/node-server'
+import { ActionStore } from './actions.js'
 import { ClaudeAi } from './ai.js'
 import { createApp } from './app.js'
 import { openDb, purgeOld } from './db.js'
@@ -29,6 +30,7 @@ const tote = new Tote(db, sheets, outbox, ai)
 const pairing = new Pairing(db)
 const app = createApp({
   tote, pairing, ai, transcribe,
+  actions: new ActionStore(db),
   publicBaseUrl: env.publicBaseUrl,
   sheetId: env.sheetId,
   serviceAccountEmail: serviceAccountEmail(env.googleServiceAccountJson),
@@ -48,6 +50,8 @@ if (memory) {
 purgeOld(db)
 setInterval(() => purgeOld(db), 3600 * 1000).unref()
 outbox.resumeAll()
+const resumed = tote.resumeDrafts()
+if (resumed) log.info('notes.resumed', { drafts: resumed })
 
 serve({ fetch: app.fetch, port: env.port, hostname: '0.0.0.0' }, info => {
   log.info('server.start', {

@@ -94,17 +94,39 @@ CREATE TABLE IF NOT EXISTS outbox (
   last_error TEXT,
   created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS actions (
+  device_id INTEGER NOT NULL,
+  key TEXT NOT NULL,
+  status INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (device_id, key)
+);
 CREATE INDEX IF NOT EXISTS outbox_shop ON outbox(shop_id, status, id);
 CREATE INDEX IF NOT EXISTS picks_session ON picks(session_id, position);
 CREATE INDEX IF NOT EXISTS lines_session ON lines(session_id);
 CREATE INDEX IF NOT EXISTS orders_session ON orders(session_id, position);
 `
 
+/** Adds a column to a table made by an earlier version, if it isn't there yet. */
+function addColumn(db: DB, table: string, column: string, def: string) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]
+  if (!cols.some(c => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`)
+}
+
 export function openDb(path: string): DB {
   const db = new Database(path)
   db.pragma('journal_mode = WAL')
   db.pragma('foreign_keys = ON')
   db.exec(SCHEMA)
+  addColumn(db, 'outbox', 'op', 'TEXT')
+  addColumn(db, 'outbox', 'result', 'TEXT')
+  addColumn(db, 'picks', 'last_op', 'TEXT')
+  addColumn(db, 'notes', 'attempt', 'TEXT')
+  addColumn(db, 'pairings', 'secret_hash', 'TEXT')
+  db.exec(`CREATE INDEX IF NOT EXISTS outbox_op ON outbox(op)`)
+  // Only one picking or packing session per shop, enforced by SQLite itself.
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS one_open_session ON sessions(shop_id) WHERE phase IN ('picking','packing')`)
   return db
 }
 
@@ -118,5 +140,6 @@ export function purgeOld(db: DB, now = Date.now()): number {
   ).run(cutoff)
   db.prepare(`DELETE FROM outbox WHERE status != 'waiting' AND created_at < ?`).run(cutoff)
   db.prepare(`DELETE FROM pairings WHERE expires_at < ?`).run(cutoff)
+  db.prepare(`DELETE FROM actions WHERE created_at < ?`).run(now - 24 * 3600 * 1000)
   return res.changes
 }
