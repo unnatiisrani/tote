@@ -22,6 +22,18 @@ export function fit(line: string, maxPx = TEXT_W): string {
 }
 
 /**
+ * One lens line of head + name + tail where only the name is cut, so a long product name
+ * can't push the quantity or the shortage off the line.
+ */
+export function fitKeep(head: string, name: string, tail: string, maxPx = TEXT_W): string {
+  let n = name
+  const room = maxPx - getTextWidth(head) - getTextWidth(tail)
+  if (getTextWidth(head + n + tail) > maxPx) n = room > getTextWidth('...') ? pxTruncate(n, room) : ''
+  while (n && bytes(head + n + tail) > MAX_BYTES) n = n.length > 4 ? n.slice(0, -4) + '...' : ''
+  return fit(head + n + tail, maxPx)
+}
+
+/**
  * Word-wraps text into lens lines. A word wider than a line (a long host name) is split
  * at '.', '-' or '/' where it can be, else anywhere. Nothing is cut.
  */

@@ -1,7 +1,7 @@
 // What each screen puts on the lens: a header line and body lines. Pure functions of the model.
 import type { NoteView, OrderView, PickView, ReadyPreview, ShortResult, StateResponse, Summary } from './api-types'
 import { BODY_LINES, BUILD, READ_W } from './config'
-import { center, fit, plural, qty, width, wrap } from './text'
+import { center, fit, fitKeep, plural, qty, width, wrap } from './text'
 
 export interface Frame {
   header: string
@@ -85,14 +85,15 @@ function shelfOf(pick: PickView): string {
   return pick.shelf || '-'
 }
 
-export function pickRowText(pick: PickView): string {
-  if (pick.status === 'short') return `${MARK.short} ${shelfOf(pick)}  ${pick.item} ${pick.found ?? 0} of ${pick.need}`
+/** A pick's row. A long item name is cut before the count is. */
+export function pickRowText(pick: PickView, prefix = ''): string {
+  if (pick.status === 'short') return fitKeep(`${prefix}${MARK.short} ${shelfOf(pick)}  `, pick.item, ` ${pick.found ?? 0} of ${pick.need}`)
   if (!pick.known) {
     const mark = pick.status === 'picked' ? MARK.picked : MARK.unknown
-    return `${mark} ${pick.item} ${qty(pick.need)}`
+    return fitKeep(`${prefix}${mark} `, pick.item, ` ${qty(pick.need)}`)
   }
   const mark = pick.status === 'picked' ? MARK.picked : MARK.open
-  return `${mark} ${shelfOf(pick)}  ${pick.item} ${qty(pick.need)}`
+  return fitKeep(`${prefix}${mark} ${shelfOf(pick)}  `, pick.item, ` ${qty(pick.need)}`)
 }
 
 /** The line under the current pick: which orders it's for. */
@@ -125,7 +126,7 @@ export function pickingFrame(state: StateResponse, cursor: number, flash: string
       lines.push(prefix + (open > 0 ? `Start packing${DOT}${open} open` : 'Start packing'))
       continue
     }
-    lines.push(prefix + pickRowText(row.pick))
+    lines.push(pickRowText(row.pick, prefix))
     if (i === cursor && row.pick.orders.length > 0) lines.push(ordersLine(row.pick))
   }
   const row = rows[cursor]
@@ -182,7 +183,7 @@ function packLines(o: OrderView): string[] {
   if (picked === 0) return ['Nothing to pack. Tap to mark short']
   return o.lines.map(l => {
     const mark = l.picked > 0 ? MARK.picked : MARK.open
-    return fit(`${mark} ${l.item} ${qty(l.picked)}${l.short > 0 ? ` (${l.short} short)` : ''}`)
+    return fitKeep(`${mark} `, l.item, ` ${qty(l.picked)}${l.short > 0 ? ` (${l.short} short)` : ''}`)
   })
 }
 

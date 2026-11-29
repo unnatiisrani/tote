@@ -57,7 +57,14 @@ interface CallOptions {
   key?: string
   headers?: Record<string, string>
   timeoutMs?: number
+  /** What a whole answer looks like. A success that fails this is retried like a lost reply. */
+  check?: (v: unknown) => boolean
 }
+
+const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+const isState = (v: unknown): boolean =>
+  isObj(v) && typeof v.version === 'number' && typeof v.phase === 'string' && Array.isArray(v.picks) && Array.isArray(v.orders) && Array.isArray(v.notes)
+const isSummary = (v: unknown): boolean => isObj(v) && typeof v.packed === 'number' && Array.isArray(v.reorder)
 
 export class Api {
   token: string | null = null
@@ -80,60 +87,74 @@ export class Api {
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? TIMEOUT_MS)
     let res: Response
+    let text: string | null = null
     try {
       res = await this.fetcher(`${SERVER_URL}${path}`, { method, headers, body: payload, signal: ctrl.signal })
+      // The timeout covers the body too: an answer cut off midway is a lost reply, not a success.
+      try {
+        text = await res.text()
+      } catch {
+        text = null
+      }
     } catch {
       throw new ApiFailure('network', 0, null)
     } finally {
       clearTimeout(timer)
     }
     let json: unknown = null
-    try {
-      json = await res.json()
-    } catch {
-      json = null
+    let whole = false
+    if (text) {
+      try {
+        json = JSON.parse(text)
+        whole = true
+      } catch {
+        json = null
+      }
     }
     if (res.status === 401) throw new ApiFailure('auth', 401, json as ApiError | null)
     if (res.status >= 500 && !(json as ApiError | null)?.message) throw new ApiFailure('network', res.status, json as ApiError | null)
     if (!res.ok) throw new ApiFailure('http', res.status, json as ApiError | null)
+    // A success that didn't arrive whole is retried with the same key: the server answers it
+    // again without acting twice.
+    if (!whole || (opts.check && !opts.check(json))) throw new ApiFailure('network', res.status, null)
     return json as T
   }
 
   pairStart(): Promise<PairStart> {
-    return this.call('POST', '/api/pair/start')
+    return this.call('POST', '/api/pair/start', { check: isObj })
   }
   /** Only the device that started the pairing holds its secret, so only it gets the token. */
   pairStatus(pairingId: string, secret: string): Promise<PairStatus> {
-    return this.call('GET', `/api/pair/status?pairingId=${encodeURIComponent(pairingId)}`, { headers: { 'X-Pairing-Secret': secret } })
+    return this.call('GET', `/api/pair/status?pairingId=${encodeURIComponent(pairingId)}`, { headers: { 'X-Pairing-Secret': secret }, check: v => isObj(v) && typeof v.status === 'string' })
   }
   state(): Promise<StateResponse> {
-    return this.call('GET', '/api/state')
+    return this.call('GET', '/api/state', { check: isState })
   }
   start(key: string): Promise<StateResponse> {
-    return this.call('POST', '/api/session/start', { key })
+    return this.call('POST', '/api/session/start', { key, check: isState })
   }
   toggle(pickId: number, to: 'picked' | 'open', key: string): Promise<StateResponse> {
-    return this.call('POST', `/api/picks/${pickId}/toggle`, { body: { to }, key })
+    return this.call('POST', `/api/picks/${pickId}/toggle`, { body: { to }, key, check: isState })
   }
   short(pickId: number, found: number, key: string): Promise<StateResponse & { result: ShortResult }> {
-    return this.call('POST', `/api/picks/${pickId}/short`, { body: { found }, key })
+    return this.call('POST', `/api/picks/${pickId}/short`, { body: { found }, key, check: v => isState(v) && isObj((v as { result?: unknown }).result) })
   }
   voiceCount(pickId: number, pcm: Uint8Array): Promise<VoiceCount> {
-    return this.call('POST', `/api/voice/count?pickId=${pickId}`, { raw: pcm })
+    return this.call('POST', `/api/voice/count?pickId=${pickId}`, { raw: pcm, check: v => isObj(v) && typeof v.understood === 'boolean' })
   }
   pack(key: string): Promise<StateResponse> {
-    return this.call('POST', '/api/session/pack', { key })
+    return this.call('POST', '/api/session/pack', { key, check: isState })
   }
   packed(orderId: number, key: string): Promise<StateResponse> {
-    return this.call('POST', `/api/orders/${orderId}/packed`, { key })
+    return this.call('POST', `/api/orders/${orderId}/packed`, { key, check: isState })
   }
   approve(noteId: number, key: string): Promise<StateResponse> {
-    return this.call('POST', `/api/notes/${noteId}/approve`, { key })
+    return this.call('POST', `/api/notes/${noteId}/approve`, { key, check: isState })
   }
   skip(noteId: number, key: string): Promise<StateResponse> {
-    return this.call('POST', `/api/notes/${noteId}/skip`, { key })
+    return this.call('POST', `/api/notes/${noteId}/skip`, { key, check: isState })
   }
   finish(key: string): Promise<{ summary: Summary; state: StateResponse }> {
-    return this.call('POST', '/api/session/finish', { key, timeoutMs: FINISH_TIMEOUT_MS })
+    return this.call('POST', '/api/session/finish', { key, timeoutMs: FINISH_TIMEOUT_MS, check: v => isObj(v) && isSummary(v.summary) && isState(v.state) })
   }
 }

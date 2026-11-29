@@ -160,6 +160,7 @@ export class App {
     if (err instanceof ApiFailure && err.kind === 'auth') {
       log('server says the token is not valid; pairing again')
       this.queue = []
+      this.finishing = false
       void clearToken(this.bridge)
       void this.pair()
       return true
@@ -170,6 +171,16 @@ export class App {
   // ───────────────────────── state ─────────────────────────
 
   private applyState(s: StateResponse, force: boolean): void {
+    if (this.screen.kind === 'finished') {
+      const last = s.lastSummary
+      if (last && JSON.stringify(last) !== JSON.stringify(this.screen.summary)) {
+        log(`finish summary updated: reorder ${last.reorder.join(', ') || 'none'}`)
+        this.screen = { kind: 'finished', summary: last }
+        this.render()
+      }
+      // Polling on this screen only waits for the Finish write to land.
+      if (!last || s.unsaved.waiting === 0) this.stopPolling()
+    }
     const bucket = s.unsaved.waiting > 0 && s.unsaved.oldestAgeSec > 20 ? s.unsaved.waiting : 0
     const key = `${s.version}|${s.phase}|${s.notice ?? ''}|${bucket}`
     if (!force && key === this.stateKey) return
@@ -239,18 +250,13 @@ export class App {
     try {
       while (this.queue.length && !this.closed) {
         const a = this.queue[0]
+        let res: unknown
         try {
-          const res = await a.run()
-          this.queue.shift()
-          delay = 1000
-          if (this.offline) this.setOffline(false)
-          a.settle?.()
-          const state = stateOf(res)
-          if (state && !a.keepScreen) this.applyState(state, true)
-          a.done?.(res)
+          res = await a.run()
         } catch (err) {
           if (this.isAuth(err)) return
           if (err instanceof ApiFailure && err.kind === 'network') {
+            // No answer, or one cut off: the same action again, with the same key.
             log(`${a.label}: no connection, retrying in ${delay} ms`)
             this.setOffline(true)
             await sleep(delay)
@@ -258,10 +264,28 @@ export class App {
             continue
           }
           this.queue.shift()
-          a.settle?.()
           log(`${a.label} refused: ${String(err)}`)
-          if (err instanceof ApiFailure) a.fail?.(err)
+          try {
+            a.settle?.()
+            a.fail?.(err instanceof ApiFailure ? err : new ApiFailure('http', 0, null))
+          } catch (e) {
+            log(`${a.label}: ${String(e)}`)
+          }
           void this.pollOnce()
+          this.render()
+          continue
+        }
+        // A whole, checked answer (see Api.call): the action is done, and leaves the queue once.
+        this.queue.shift()
+        delay = 1000
+        try {
+          if (this.offline) this.setOffline(false)
+          a.settle?.()
+          const state = stateOf(res)
+          if (state && !a.keepScreen) this.applyState(state, true)
+          a.done?.(res)
+        } catch (err) {
+          log(`${a.label}: ${String(err)}`)
           this.render()
         }
       }
@@ -731,21 +755,24 @@ export class App {
     this.finishing = true
     // The server waits for queued Sheet writes before it answers, so this can take a few seconds.
     this.showFlash('Finishing...', 15000)
+    // One key for every try: a retry after a lost or cut-off answer gets the same summary.
     const key = newActionKey()
     this.enqueue({
       label: 'finish',
       run: () => this.api.finish(key),
       keepScreen: true,
+      settle: () => {
+        this.finishing = false
+      },
       done: res => {
         const { summary, state } = res as { summary: Summary; state: StateResponse }
-        this.finishing = false
         this.state = state
         this.go({ kind: 'finished', summary })
+        // The Sheet write may land after this answer: until it does, keep asking for the
+        // summary the server saves when it lands, with the Reorder list the Sheet got.
+        if (state.unsaved.waiting > 0) this.startPolling()
       },
-      fail: err => {
-        this.finishing = false
-        this.showFlash(err.lensMessage ?? errorText(err))
-      },
+      fail: err => this.showFlash(err.lensMessage ?? errorText(err)),
     })
   }
 

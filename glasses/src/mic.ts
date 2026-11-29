@@ -12,7 +12,12 @@ export type MicEnd = { pcm: Uint8Array | null; reason: 'silence' | 'timeout' | '
 
 const BYTES_PER_MS = 32 // 16000 samples/s * 2 bytes / 1000
 const MIN_SPEECH_MS = 150
-/** The mic clicks as it opens; ignore that before judging speech. */
+/** The mic may click as it opens: these first frames are never taken for speech or for the room. */
+const CLICK_MS = 200
+/**
+ * Until then the room's level is still being measured: nothing is decided, but the frames are
+ * kept, so a count said straight away is found once the level is known.
+ */
 const WARMUP_MS = 800
 const MIN_OPEN_RMS = 400
 /** Speech opens the VAD at this many times the room's level (about 10 dB). */
@@ -30,6 +35,8 @@ export class MicWindow {
   private loudMs = 0
   private quietMs = 0
   private heardSpeech = false
+  /** Level and length of every frame after the click, in order. */
+  private frames: { level: number; ms: number }[] = []
   /** Loudest frame after the warm-up, and when it came (ms of audio). */
   private peak = 0
   private peakAt = 0
@@ -90,8 +97,10 @@ export class MicWindow {
     const ms = pcm.length / BYTES_PER_MS
     const level = rms(pcm)
     this.heardMs += ms
-    if (this.heardMs <= WARMUP_MS) return
+    if (this.heardMs <= CLICK_MS) return
+    this.frames.push({ level, ms })
     if (this.noiseFloor < 0 || level < this.noiseFloor) this.noiseFloor = level
+    if (this.heardMs <= WARMUP_MS) return
     if (level > this.peak) {
       this.peak = level
       this.peakAt = this.heardMs
@@ -100,10 +109,13 @@ export class MicWindow {
     const stayAt = openAt * 0.5
     if (!this.speaking) {
       this.loudMs = level > openAt ? this.loudMs + ms : 0
-      if (this.loudMs >= MIN_SPEECH_MS) {
+      if (this.loudMs >= MIN_SPEECH_MS || this.spokeEarlier(openAt)) {
         this.speaking = true
         this.heardSpeech = true
+        // Quiet since then counts toward the second of silence that ends the window.
         this.quietMs = 0
+        for (let i = this.frames.length - 1; i >= 0 && this.frames[i].level < stayAt; i--) this.quietMs += this.frames[i].ms
+        if (this.quietMs >= MIC_SILENCE_MS) void this.finish('silence')
         return
       }
       // Speech that started before the room was measured: loud then, and quiet for a second now.
@@ -117,6 +129,19 @@ export class MicWindow {
     }
     this.quietMs = level < stayAt ? this.quietMs + ms : 0
     if (this.quietMs >= MIC_SILENCE_MS) void this.finish('silence')
+  }
+
+  /**
+   * Whether any earlier stretch, the warm-up included, was loud for long enough to be speech
+   * against the room's level as now known.
+   */
+  private spokeEarlier(openAt: number): boolean {
+    let run = 0
+    for (const f of this.frames) {
+      run = f.level > openAt ? run + f.ms : 0
+      if (run >= MIN_SPEECH_MS) return true
+    }
+    return false
   }
 
   /** Whether the loudest sound stood well above the room, as speech does. */
