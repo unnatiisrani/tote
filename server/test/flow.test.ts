@@ -279,6 +279,18 @@ describe('a packing session against the Sheet', () => {
   })
 })
 
+describe('no open orders', () => {
+  it('stays on the ready screen with zero orders', async () => {
+    const w = world()
+    const g = w.sheets.tab(TABS.orders)
+    const c = w.sheets.col(TABS.orders, 'Status')
+    for (const r of g.slice(1)) r[c] = 'Packed'
+    const s = await w.tote.startSession(w.device)
+    expect(s.phase).toBe('ready')
+    expect(s.preview).toEqual({ orders: 0, units: 0, picks: 0, oldest: null })
+  })
+})
+
 describe('setup', () => {
   it('fills an empty Sheet with the six tabs and the sample shop', async () => {
     const f = new FakeSheets()

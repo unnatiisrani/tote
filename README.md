@@ -1,0 +1,159 @@
+# Tote
+
+Pick and pack orders from your Google Sheet on Even G2: one tap per pick updates your stock, and a short shelf becomes a customer note Claude drafts for you to approve.
+
+Built from scratch on Nov 29; nothing existed before Nov 23.
+
+**Demo video:** _link added after recording_ · **Track:** AI Assistants & Work · **Licence:** MIT
+
+## What it does
+
+Tote is for small online sellers who run their shop from a Google Sheet. At packing time it reads every open order and turns them into one pick list, sorted the way you walk your shelves. At each shelf the glasses show what to take and which orders it's for, and one tap marks it picked and lowers the stock in your Sheet. When a shelf has fewer than the Sheet says, hold and say "only two". Tote gives what's there to the oldest orders, corrects the stock, and Claude drafts a note to each customer left short. Then you pack box by box, approve each note with one tap, and send it yourself from your phone with the WhatsApp or email link Tote leaves in the Sheet.
+
+| Screen | |
+| --- | --- |
+| Ready | ![Ready](docs/screens/ready.png) |
+| Picking | ![Picking](docs/screens/picking.png) |
+| Short | ![Short](docs/screens/short.png) |
+| Short result | ![Short result](docs/screens/short-result.png) |
+| Packing | ![Packing](docs/screens/packing.png) |
+| Note | ![Note](docs/screens/note.png) |
+| Finished | ![Finished](docs/screens/finished.png) |
+| Setup | ![Setup](docs/screens/setup.png) |
+
+## Safety and privacy
+
+Tote touches a shop's stock and orders and nothing else.
+
+- Tote never sends anything to a customer. It drafts notes; the seller reads each one on the lens, approves it into the Messages tab, and sends it from their own phone with the link there.
+- Every change Tote makes to the Sheet gets a Log row with the value before and after, so any change can be traced and put back by hand.
+- Tote writes only On hand in Stock and Status, Picked and Note in Orders, and otherwise only appends to its own tabs. It never deletes, sorts or moves rows, and it writes with `RAW` input so no cell text runs as a formula.
+- Voice never changes stock on its own. A spoken count only moves the number on the short screen, and the tap confirms it.
+- The service account reaches only the Sheets a seller shares with it, with the Sheets scope alone and no Drive access. Removing it from the Sheet's sharing cuts Tote off at once.
+- Claude receives item names, quantities, order numbers, the shop name and the restock promise. Customer names and contacts go only to the seller's own Sheet, server and glasses, never to Claude or any other service.
+- The server keeps a session's data, including customer first names and contacts, for 7 days for undo and debugging, then deletes it. The Sheet stays the record.
+- Pairing codes expire after 10 minutes and work once. Device tokens are random 32-byte values, stored only as hashes. Only a paired device can start a session, and only one session runs per Sheet at a time.
+- Every key stays on the server. The glasses bundle holds only the server URL.
+- No payments: Tote never charges, refunds or orders anything.
+
+> **Single-sheet mode is for the demo only.** With `SHEET_ID` set, any device that reaches the server pairs with that Sheet at once, with no code. Leave it empty in any real deployment.
+
+## How the parts fit
+
+```
+G2 glasses ⇄ Even app (phone WebView) ── glasses/ (Vite + TS, Even Hub SDK)
+                                              │  HTTPS JSON, Bearer device token
+                                              ▼
+                                         server/ (Node, Hono)
+                                          ├─ SQLite: session, pairing, write queue (outbox)
+                                          ├─ Google Sheets API (service account, Sheets scope only)
+                                          ├─ Claude (note drafts, spoken-count fallback)
+                                          └─ Deepgram or OpenAI (speech to text)
+```
+
+- **`glasses/`** is the Even Hub app, started from the official `asr` template. Two text containers: a header and a body redrawn in place. It polls `GET /api/state` every 3 seconds during a session and redraws only when something changed. The mic opens only on the short screen.
+- **`server/`** is one Node process. It reads Stock, Orders and Setup in one `values.batchGet`, builds one pick per SKU sorted by shelf, and keeps the session in SQLite so the glasses get an answer at once. Every action writes a job to the `outbox` table in the same transaction as the state change. One worker per shop runs the jobs in order: it reads the rows, finds them by key (never by a remembered row number), writes every cell in one `values.batchUpdate`, and appends Log, Messages or Reorder rows. On a 429, a 5xx or a network error it retries with backoff (about 1, 2, 4, 8, 16, 32 s, then every 60 s) and never drops a job. A stock change applies to the value read when the job runs, so an edit the seller makes meanwhile is kept, and stock never goes below 0.
+- **`scripts/seed-sheet.ts`** fills an empty Sheet with Tote's tabs and the sample shop, using the same code as the setup page's sample option.
+
+### The Google Sheet
+
+| Tab | Columns | Who writes what |
+| --- | --- | --- |
+| Stock | SKU, Item, Shelf, On hand, Reorder at | The seller. Tote changes only On hand |
+| Orders | Date, Order, Customer, Contact, SKU, Qty, Status, Picked, Note | The seller adds rows. Tote writes only Status, Picked and Note |
+| Messages | Time, Order, Customer, Contact, Message, Send link, Status | Tote appends rows; the seller sends |
+| Log | Time, Session, Event, SKU, Order, Change, Before, After, Detail | Tote appends only |
+| Reorder | Time, SKU, Item, On hand, Reorder at | Tote appends at Finish |
+| Setup | Key, Value: Shop name, Sign-off, Restock promise, Country code | The seller |
+
+Tote finds columns by header name, ignoring case, so columns can be reordered. It also accepts these aliases: SKU as Code or Item code; Item as Name or Product; Shelf as Location, Bin or Rack; On hand as Stock or Qty on hand; Qty as Quantity or Units; Order as Order ID or Order no. An order row is open when its Status is empty or "New".
+
+## Setup
+
+You need Node 20 or newer, a Google account, an Anthropic API key, and a Deepgram or OpenAI key.
+
+### 1. Google service account
+
+1. In the [Google Cloud console](https://console.cloud.google.com/projectcreate), create a project. If an organisation policy blocks key creation, use a project under a personal Google account.
+2. Enable the [Google Sheets API](https://console.cloud.google.com/apis/library/sheets.googleapis.com) for it.
+3. Under [Service Accounts](https://console.cloud.google.com/iam-admin/serviceaccounts), create a service account. Give it no project role.
+4. Open it, then **Keys → Add key → Create new key → JSON**. Keep the file outside the repo.
+5. Write it into `.env` as one line:
+   ```sh
+   node scripts/set-google-key.mjs ~/Downloads/<key-file>.json
+   ```
+
+### 2. Keys and settings
+
+Copy `.env.example` to `.env` in the repo root (the script above does this for you), then fill in:
+
+| Name | Use |
+| --- | --- |
+| `GOOGLE_SERVICE_ACCOUNT_JSON` | The service account key, as one line of JSON |
+| `ANTHROPIC_API_KEY` | Claude calls |
+| `STT_PROVIDER` | `deepgram` or `openai` |
+| `DEEPGRAM_API_KEY` or `OPENAI_API_KEY` | Speech to text |
+| `PUBLIC_BASE_URL` | The server's HTTPS origin. The glasses build gets it as `VITE_SERVER_URL`, and it goes in `glasses/app.json` under `network.whitelist` |
+| `SHEET_ID` | Optional single-sheet mode for the demo. Dev only |
+| `DATABASE_PATH` | Defaults to `./tote.db` (inside `server/`) |
+
+### 3. The Sheet
+
+Create an empty Google Sheet and share it with the service account's email (`client_email` in the key) as **Editor**. Then either fill it with the sample shop:
+
+```sh
+cd server && npm install
+npm run seed -- "https://docs.google.com/spreadsheets/d/<id>/edit"
+```
+
+or link your own Sheet from the setup page on your phone (step 5). Setup adds any missing tab and never touches your rows.
+
+### 4. Run it
+
+```sh
+# Terminal 1: the server
+cd server && npm install && npm start            # http://127.0.0.1:8787, GET /health → ok
+
+# Terminal 2: the glasses app and the simulator
+cd glasses && npm install
+npm run dev                                      # Vite on 127.0.0.1:5174
+npm run sim                                      # Even Hub simulator, automation API on :9898
+```
+
+For real glasses, expose the server over HTTPS and point the build at it:
+
+```sh
+cloudflared tunnel --url http://localhost:8787   # prints https://<name>.trycloudflare.com
+# Put that origin in PUBLIC_BASE_URL in .env and in glasses/app.json network.whitelist, then:
+cd glasses && npm run dev -- --host 0.0.0.0
+npx evenhub qr --url "http://<your-LAN-IP>:5174"
+```
+
+### 5. Pair the glasses
+
+Without `SHEET_ID`, the glasses show a 6-character code and the setup URL. Open `<PUBLIC_BASE_URL>/setup` on your phone, enter the code and your Sheet link, and tick "Fill an empty Sheet with sample data" if you want the sample shop. The code lasts 10 minutes and works once.
+
+### Tests
+
+```sh
+cd server && npm test
+```
+
+The tests run the server logic against an in-memory Sheet: shelf sorting, header aliases, open rows, allocation, the smart default, stock deltas applied at write time, stock held at 0, retries that never drop a job, missing keys, a mid-session sort of Orders, the spoken-count rules, the note fallback, send links, RAW writes, pairing codes, and the one-session-per-Sheet rule.
+
+## Gestures
+
+| Gesture | Picking | Short screen | Packing | Note |
+| --- | --- | --- | --- | --- |
+| Swipe down / up | Cursor down / up | Count down / up | Next / previous order | Nothing |
+| Tap | Picked, or undo on a picked row | Confirm the count | Mark packed | Approve |
+| Long press | Open the short screen | Cancel | Nothing | Skip |
+| Double tap | Exit, on every screen | | | |
+
+A tap within 1.5 seconds of a scroll is ignored, because the G2 sometimes reports the end of a scroll as a tap, and in Tote a stray tap changes stock.
+
+## Limits and notes
+
+- One picker per Sheet at a time. A device that hasn't been seen for 10 minutes gives up its session, so a re-paired phone can take it over.
+- Reading whole tabs suits a Sheet of up to a few thousand rows.
+- If a batch write succeeds but its response is lost on the network, the retry could apply that one stock change twice. Each job records its progress, so a failure after the write (for example, while appending the Log row) never repeats the write.

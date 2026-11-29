@@ -154,7 +154,11 @@ export class Tote {
     const { stock, orders } = await this.readSheet(device.shopId)
     const plan = buildPlan(stock, orders)
     this.previewCache.delete(device.shopId)
-    if (!plan.orders.length) return this.state(device)
+    if (!plan.orders.length) {
+      // Nothing to pick: the ready screen says so and offers to check again.
+      this.previewCache.set(device.shopId, { at: this.now(), preview: { orders: 0, units: 0, picks: 0, oldest: null } })
+      return this.state(device)
+    }
 
     const sessionId = this.db.transaction(() => {
       const sid = Number(this.db.prepare(`INSERT INTO sessions (shop_id, device_id, phase, version, units, started_at) VALUES (?, ?, 'picking', 1, ?, ?)`)
