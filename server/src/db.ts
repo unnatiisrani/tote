@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3'
+import { log } from './log.js'
 
 export type DB = Database.Database
 
@@ -124,10 +125,33 @@ export function openDb(path: string): DB {
   addColumn(db, 'picks', 'last_op', 'TEXT')
   addColumn(db, 'notes', 'attempt', 'TEXT')
   addColumn(db, 'pairings', 'secret_hash', 'TEXT')
+  addColumn(db, 'outbox', 'fence', 'INTEGER')
+  addColumn(db, 'outbox', 'attempts', 'INTEGER NOT NULL DEFAULT 0')
+  addColumn(db, 'outbox', 'plans', 'TEXT')
+  addColumn(db, 'outbox', 'settled_at', 'INTEGER')
   db.exec(`CREATE INDEX IF NOT EXISTS outbox_op ON outbox(op)`)
+  closeExtraSessions(db)
   // Only one picking or packing session per shop, enforced by SQLite itself.
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS one_open_session ON sessions(shop_id) WHERE phase IN ('picking','packing')`)
   return db
+}
+
+/**
+ * The version before the unique index let a shop have two open sessions. Before the index is
+ * made, the newest stays open and the others close. Their queued Sheet writes stay in the
+ * outbox and still run: the queue belongs to the shop, not the session.
+ */
+export function closeExtraSessions(db: DB, now = Date.now()): number {
+  const extra = db.prepare(
+    `SELECT shop_id, MAX(id) AS keep FROM sessions WHERE phase IN ('picking','packing') GROUP BY shop_id HAVING COUNT(*) > 1`,
+  ).all() as { shop_id: number; keep: number }[]
+  let closed = 0
+  for (const e of extra) {
+    closed += db.prepare(`UPDATE sessions SET phase = 'done', finished_at = ? WHERE shop_id = ? AND phase IN ('picking','packing') AND id != ?`)
+      .run(now, e.shop_id, e.keep).changes
+  }
+  if (closed) log.warn('sessions.closed_extra', { closed })
+  return closed
 }
 
 const RETENTION_MS = 7 * 24 * 3600 * 1000

@@ -6,10 +6,26 @@ export type Grid = Cell[][]
 /** One cell to write: 1-based row, 0-based column. '' or null clears the cell. */
 export interface CellWrite { tab: string; row: number; col: number; value: Cell }
 
+/**
+ * A marker that lets a job's write land at most once. It is developer metadata with a fixed id,
+ * created in the same atomic batchUpdate as the job's changes. Sheets refuses the whole batch
+ * when that id already exists, so a retry or a late duplicate of a write that landed changes nothing.
+ */
+export interface Fence { id: number; value: string }
+
 /** Everything one job writes. Applied all-or-nothing. */
 export interface Commit {
   cells: CellWrite[]
   appends: { tab: string; rows: Grid }[]
+  fence?: Fence
+}
+
+export const FENCE_KEY = 'tote.op'
+
+/** True when Sheets refused a batch because this fence already exists: an earlier write of the job landed. */
+export function isFenceTaken(err: unknown, id: number): boolean {
+  const e = err as { status?: number | null; message?: string }
+  return e?.status === 400 && /developer metadata with that ID already exists/i.test(e.message ?? '') && (e.message ?? '').includes(`[${id}]`)
 }
 
 /** The few Sheets calls Tote makes. GoogleSheetsApi is the real one; MemorySheets is the fake. */
@@ -30,6 +46,10 @@ export interface SheetsApi {
    * Op lands together with the stock and order changes, or none of them does.
    */
   commit(spreadsheetId: string, change: Commit): Promise<void>
+  /** The value of a fence, or null when there is none with that id. */
+  fenceValue(spreadsheetId: string, id: number): Promise<string | null>
+  /** Removes fences that are no longer needed. Ids that don't exist are fine. */
+  clearFences(spreadsheetId: string, ids: number[]): Promise<void>
 }
 
 export class SheetError extends Error {
@@ -126,7 +146,7 @@ export class GoogleSheetsApi implements SheetsApi {
   }
 
   async commit(spreadsheetId: string, change: Commit) {
-    if (!change.cells.length && !change.appends.some(a => a.rows.length)) return
+    if (!change.cells.length && !change.appends.some(a => a.rows.length) && !change.fence) return
     let ids = this.ids.get(spreadsheetId) ?? (await this.meta(spreadsheetId)).ids
     const idOf = async (tab: string) => {
       if (ids[tab] === undefined) ids = (await this.meta(spreadsheetId)).ids
@@ -134,6 +154,13 @@ export class GoogleSheetsApi implements SheetsApi {
       return ids[tab]
     }
     const requests: sheets_v4.Schema$Request[] = []
+    if (change.fence) {
+      requests.push({
+        createDeveloperMetadata: {
+          developerMetadata: { metadataId: change.fence.id, metadataKey: FENCE_KEY, metadataValue: change.fence.value, location: { spreadsheet: true }, visibility: 'DOCUMENT' },
+        },
+      })
+    }
     for (const c of change.cells) {
       requests.push({
         updateCells: {
@@ -154,6 +181,27 @@ export class GoogleSheetsApi implements SheetsApi {
       if (e.status === 400) this.ids.delete(spreadsheetId) // a tab may have been recreated
       throw e
     }
+  }
+
+  async fenceValue(spreadsheetId: string, id: number) {
+    try {
+      const res = await this.sheets.spreadsheets.developerMetadata.get({ spreadsheetId, metadataId: id })
+      return res.data.metadataValue ?? ''
+    } catch (err) {
+      const e = toSheetError(err)
+      if (e.status === 404) return null
+      throw e
+    }
+  }
+
+  async clearFences(spreadsheetId: string, ids: number[]) {
+    if (!ids.length) return
+    try {
+      await this.sheets.spreadsheets.batchUpdate({
+        spreadsheetId,
+        requestBody: { requests: ids.map(metadataId => ({ deleteDeveloperMetadata: { dataFilter: { developerMetadataLookup: { metadataId } } } })) },
+      })
+    } catch (err) { throw toSheetError(err) }
   }
 
   /** Used only by scripts/reset-demo-sheet.ts. Tote itself never clears or deletes. */

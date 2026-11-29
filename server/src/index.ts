@@ -49,7 +49,13 @@ if (memory) {
 
 purgeOld(db)
 setInterval(() => purgeOld(db), 3600 * 1000).unref()
+const adopted = outbox.adoptLegacyJobs()
+if (adopted) log.warn('outbox.legacy', { jobs: adopted })
 outbox.resumeAll()
+// Fences stop late copies of a write; after 15 minutes none can arrive, so they're removed.
+const clearFences = () => void outbox.clearOldFences().catch(err => log.warn('fence.clear', { error: String(err) }))
+setTimeout(clearFences, 60 * 1000).unref()
+setInterval(clearFences, 15 * 60 * 1000).unref()
 void warmUpStt()
 const resumed = tote.resumeDrafts()
 if (resumed) log.info('notes.resumed', { drafts: resumed })

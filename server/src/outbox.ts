@@ -1,8 +1,8 @@
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomInt } from 'node:crypto'
 import type { DB } from './db.js'
 import { log } from './log.js'
-import { SheetError, toSheetError, type Cell, type CellWrite, type Commit, type Grid, type SheetsApi } from './sheet/api.js'
-import { HeaderError, isOpen, readOrders, readStock, skuKey, toNumber } from './sheet/read.js'
+import { isFenceTaken, SheetError, toSheetError, type Cell, type CellWrite, type Commit, type Grid, type SheetsApi } from './sheet/api.js'
+import { HeaderError, isOpen, readOrders, readStock, skuKey, toNumber, type OrderRow } from './sheet/read.js'
 import { HEADERS, mapHeaders, norm, quoteTab, TABS } from './sheet/schema.js'
 
 /**
@@ -16,7 +16,11 @@ export interface StockOp { sku: string; delta?: number; set?: number; undoOf?: s
  * `add` adds units to Picked (spread over duplicate rows by their Qty); `undoOf` takes back
  * exactly what an earlier job added; `status` goes on every open row; `note` on the first.
  */
-export interface OrderOp { orderNo: string; sku: string; add?: number; undoOf?: string; status?: string; note?: string }
+export interface OrderOp {
+  orderNo: string; sku: string; add?: number; undoOf?: string; status?: string; note?: string
+  /** Jobs from an older version only: the Picked value for the first open row (blank for none). */
+  setPicked?: number | ''
+}
 
 export interface LogEntry {
   event: string
@@ -28,8 +32,12 @@ export interface LogEntry {
   stockSku?: string
 }
 
+/** The payload version. Jobs saved without it (and without an op) came from an older Tote. */
+export const JOB_VERSION = 2
+
 /** One unit of Sheet work, written in the same SQLite transaction as the state change it records. */
 export interface Job {
+  v?: number
   /** Random id. It goes in the Log row's Op column, in the same atomic write as the changes. */
   op: string
   sessionId: number | null
@@ -37,22 +45,32 @@ export interface Job {
   time: string
   stock?: StockOp[]
   orders?: OrderOp[]
-  /** At least one row: the first carries the receipt. */
+  /** Log rows, each with the job's Op. Empty only for a job that carries rows an older version left. */
   log: LogEntry[]
   /** Rows for Messages, keyed by its header names. */
   messages?: Record<string, Cell>[]
   /** SKUs to check against Reorder at when the job runs. */
   reorder?: { sku: string; item: string }[]
+  /** Rows carried over from a job an older version left half done, keyed by header names. */
+  rows?: { tab: 'log' | 'messages' | 'reorder'; values: Record<string, Cell> }[]
 }
+
+/** One order row a job changed: which row (by what it says, not where it is) and its Picked before and after. */
+export interface RowChange { fp: string; before: number; after: number }
 
 /** What a job actually did, kept so an undo can reverse it and Finish can report it. */
 export interface JobResult {
   stock: Record<string, { before: number; after: number; held: boolean }>
-  /** `${orderNo}|${skuKey}` to the units added to each matching open row, in row order. */
-  picked: Record<string, number[]>
+  /**
+   * `${orderNo}|${skuKey}` to the rows whose Picked the job changed. Results saved by the
+   * previous version hold the units added to each matching row, in row order, instead.
+   */
+  picked: Record<string, RowChange[] | number[]>
   reorder: { sku: string; item: string; onHand: number }[]
-  /** True when a retry found the job's receipt instead of writing again. */
-  fromReceipt?: boolean
+  /** True when the job's write had already landed on an earlier try and nothing was written again. */
+  recovered?: boolean
+  /** Rebuilt from a Log receipt alone (jobs tried by the previous version): stock only. */
+  partial?: boolean
 }
 
 /** Fails only this job: a key or column it needs isn't in the Sheet any more. */
@@ -77,13 +95,23 @@ export function newOp(): string {
   return randomBytes(6).toString('hex')
 }
 
+/** A random developer metadata id for a job's fence. */
+export function newFence(): number {
+  return randomInt(1, 2 ** 31 - 1)
+}
+
 export function enqueue(db: DB, shopId: number, job: Omit<Job, 'op'> & { op?: string }, now = Date.now()): { id: number; op: string } {
   const op = job.op ?? newOp()
-  const full: Job = { ...job, op }
+  const full: Job = { ...job, v: JOB_VERSION, op }
   const res = db.prepare(
-    `INSERT INTO outbox (shop_id, session_id, op, job, status, tries, next_try_at, created_at) VALUES (?, ?, ?, ?, 'waiting', 0, ?, ?)`,
-  ).run(shopId, job.sessionId, op, JSON.stringify(full), now, now)
+    `INSERT INTO outbox (shop_id, session_id, op, job, status, tries, next_try_at, created_at, fence) VALUES (?, ?, ?, ?, 'waiting', 0, ?, ?, ?)`,
+  ).run(shopId, job.sessionId, op, JSON.stringify(full), now, now, newFence())
   return { id: Number(res.lastInsertRowid), op }
+}
+
+/** What identifies an order row apart from its place in the tab: every cell Tote doesn't write. */
+export function rowPrint(r: OrderRow): string {
+  return r.print
 }
 
 const pickedKey = (orderNo: string, sku: string) => `${norm(orderNo)}|${skuKey(sku)}`
@@ -195,21 +223,40 @@ export function planWrites(job: Job, view: SheetView, sessionLabel: string, ref:
       else if (op.undoOf) {
         const r = ref(op.undoOf)
         const done = r?.result?.picked[pk]
-        if (done) {
-          incs = matches.map((m, i) => -Math.min(m.picked, done[i] ?? 0))
+        if (done && done.length && typeof done[0] === 'object') {
+          // Find each row the pick changed by what the row says and the Picked the pick left
+          // there, wherever a sort has moved it. Stop if it can't be found: the seller edited it.
+          incs = matches.map(() => 0)
+          const used = new Set<number>()
+          for (const d of done as RowChange[]) {
+            const i = matches.findIndex((m, j) => !used.has(j) && rowPrint(m) === d.fp && m.picked === d.after)
+            if (i < 0) throw new KeyMissing(`Sheet changed: ${op.orderNo} Picked edited`)
+            used.add(i)
+            incs[i] = d.before - d.after
+          }
+        } else if (done && done.length) {
+          const added = done as number[] // saved by the previous version: units per row, in row order
+          incs = matches.map((m, i) => -Math.min(m.picked, added[i] ?? 0))
+        } else if (done) {
+          incs = matches.map(() => 0) // the pick changed no row here
         } else if (r && r.status !== 'failed') {
           const added = r.job.orders?.find(o => pickedKey(o.orderNo, o.sku) === pk)?.add ?? 0
           incs = spread(matches, -added)
         } else incs = matches.map(() => 0)
+      } else if (op.setPicked !== undefined) {
+        const target = op.setPicked === '' ? 0 : Math.max(0, Math.round(Number(op.setPicked) || 0))
+        incs = matches.map((m, i) => (i === 0 ? target - m.picked : 0))
       }
       if (incs) {
         if (cols.picked === undefined) throw new KeyMissing('Sheet changed: Picked missing')
-        result.picked[pk] = incs
+        const changes: RowChange[] = []
         matches.forEach((m, i) => {
           if (!incs![i]) return
           const after = Math.max(0, m.picked + incs![i])
+          changes.push({ fp: rowPrint(m), before: m.picked, after })
           cells.push({ tab: TABS.orders, row: m.row, col: cols.picked!, value: after > 0 ? after : '' })
         })
+        result.picked[pk] = changes
       }
       if (op.status !== undefined) {
         if (cols.status === undefined) throw new KeyMissing('Sheet changed: Status missing')
@@ -222,14 +269,26 @@ export function planWrites(job: Job, view: SheetView, sessionLabel: string, ref:
     }
   }
 
+  // The Log's Op column carries each job's receipt. If it's gone, put the header back in the same write.
+  let logHeader = view.logHeader
+  if (mapHeaders(logHeader, HEADERS.log)['Op'] === undefined) {
+    if (!logHeader.some(c => String(c ?? '').trim())) {
+      logHeader = [...HEADERS.log]
+      logHeader.forEach((h, col) => cells.push({ tab: TABS.log, row: 1, col, value: h }))
+    } else {
+      cells.push({ tab: TABS.log, row: 1, col: logHeader.length, value: 'Op' })
+      logHeader = [...logHeader, 'Op']
+    }
+  }
   const logRows: Grid = job.log.map(e => {
     const s = e.stockSku ? result.stock[skuKey(e.stockSku)] : undefined
     const detail = s?.held ? `${e.detail}${e.detail ? '; ' : ''}held at 0` : e.detail
-    return rowFor(view.logHeader, HEADERS.log, {
+    return rowFor(logHeader, HEADERS.log, {
       Time: job.time, Session: sessionLabel, Event: e.event, SKU: e.sku, Order: e.order, Change: e.change,
       Before: s ? s.before : '', After: s ? s.after : '', Detail: detail, Op: job.op,
     })
   })
+  for (const r of job.rows ?? []) if (r.tab === 'log') logRows.push(rowFor(logHeader, HEADERS.log, { ...r.values, Op: job.op }))
 
   const reorderRows: Grid = []
   if (job.reorder?.length && stockRows) {
@@ -244,6 +303,10 @@ export function planWrites(job: Job, view: SheetView, sessionLabel: string, ref:
     }
   }
   const messageRows: Grid = (job.messages ?? []).map(m => rowFor(view.messagesHeader, HEADERS.messages, m))
+  for (const r of job.rows ?? []) {
+    if (r.tab === 'messages') messageRows.push(rowFor(view.messagesHeader, HEADERS.messages, r.values))
+    if (r.tab === 'reorder') reorderRows.push(rowFor(view.reorderHeader, HEADERS.reorder, r.values))
+  }
 
   return {
     commit: {
@@ -265,7 +328,7 @@ export function findReceipt(job: Job, logGrid: Grid): JobResult | null {
   if (cols['Op'] === undefined) return null
   const rows = logGrid.slice(1).filter(r => String(r?.[cols['Op']] ?? '') === job.op)
   if (!rows.length) return null
-  const result: JobResult = { stock: {}, picked: {}, reorder: [], fromReceipt: true }
+  const result: JobResult = { stock: {}, picked: {}, reorder: [], recovered: true, partial: true }
   for (const r of rows) {
     const sku = String(r[cols['SKU']] ?? '')
     const before = toNumber(r[cols['Before']])
@@ -285,6 +348,8 @@ export class Outbox {
   readonly notices = new Map<number, Notice>()
   /** Called after any job finishes or fails, so sessions can bump their version. */
   onChange: (shopId: number) => void = () => {}
+  /** Called with each job's result once it is done. */
+  onDone: (job: Job, result: JobResult) => void = () => {}
 
   constructor(private db: DB, private sheets: () => SheetsApi, private now = () => Date.now()) {}
 
@@ -370,26 +435,27 @@ export class Outbox {
   /** Runs the shop's oldest waiting job once. Exposed for tests. */
   async runOnce(shopId: number): Promise<'done' | 'failed' | 'retry' | 'empty'> {
     const row = this.db.prepare(
-      `SELECT o.id, o.job, o.tries, o.session_id, s.sheet_id FROM outbox o JOIN shops s ON s.id = o.shop_id
+      `SELECT o.id, o.job, o.tries, o.session_id, o.fence, o.attempts, o.plans, s.sheet_id FROM outbox o JOIN shops s ON s.id = o.shop_id
        WHERE o.shop_id = ? AND o.status = 'waiting' ORDER BY o.id LIMIT 1`,
-    ).get(shopId) as { id: number; job: string; tries: number; session_id: number | null; sheet_id: string } | undefined
+    ).get(shopId) as QueueRow | undefined
     if (!row) return 'empty'
     const job = JSON.parse(row.job) as Job
     const started = this.now()
     const fields = { shop: shopId, session: row.session_id, job: row.id, op: job.op, kind: job.kind }
     try {
-      const result = await this.execute(row.sheet_id, job)
-      this.db.prepare(`UPDATE outbox SET status = 'done', result = ?, last_error = NULL WHERE id = ?`).run(JSON.stringify(result), row.id)
+      const result = await this.execute(row, job)
+      this.db.prepare(`UPDATE outbox SET status = 'done', result = ?, last_error = NULL, settled_at = ? WHERE id = ?`).run(JSON.stringify(result), this.now(), row.id)
       const n = this.notices.get(shopId)
       if (n && !n.text.startsWith('Sheet changed')) this.notices.delete(shopId)
-      log.info('job.done', { ...fields, tries: row.tries + 1, receipt: !!result.fromReceipt, ms: this.now() - started })
+      log.info('job.done', { ...fields, tries: row.tries + 1, recovered: !!result.recovered, ms: this.now() - started })
+      try { this.onDone(job, result) } catch (err) { log.error('job.onDone', { ...fields, error: String(err) }) }
       this.onChange(shopId)
       return 'done'
     } catch (err) {
       const e = err instanceof KeyMissing ? err : toSheetError(err)
       if (e instanceof KeyMissing || (e instanceof SheetError && !e.retryable)) {
         const text = e instanceof KeyMissing ? e.message : 'Sheet changed: check the tabs'
-        this.db.prepare(`UPDATE outbox SET status = 'failed', tries = tries + 1, last_error = ? WHERE id = ?`).run(`${e.message}`.slice(0, 500), row.id)
+        this.db.prepare(`UPDATE outbox SET status = 'failed', tries = tries + 1, last_error = ?, settled_at = ? WHERE id = ?`).run(`${e.message}`.slice(0, 500), this.now(), row.id)
         this.setNotice(shopId, text, 30000)
         log.warn('job.failed', { ...fields, error: e.message, ms: this.now() - started })
         this.onChange(shopId)
@@ -406,31 +472,173 @@ export class Outbox {
   }
 
   /**
-   * One read and one atomic write. If the job's receipt is already in the Log (an earlier
-   * try landed but its reply was lost), the job is done and nothing is written again.
+   * One read and one atomic write. The write carries the job's fence, so it lands at most once:
+   * if an earlier try already landed (its reply lost, or still on its way), Sheets refuses this
+   * one whole, and the fence's value names the try whose planned changes the Sheet got.
    */
-  private async execute(sheetId: string, job: Job): Promise<JobResult> {
+  private async execute(row: QueueRow, job: Job): Promise<JobResult> {
     const api = this.sheets()
+    // Every job queued by this version has a fence. One without came from the previous version,
+    // whose write may have landed with the reply lost, so look for its receipt in the Log first.
+    const triedUnfenced = row.fence === null
     const needStock = !!(job.stock?.length || job.reorder?.length)
     const needOrders = !!job.orders?.length
-    const ranges = [`${quoteTab(TABS.log)}!A1:Z`]
-    if (job.messages?.length) ranges.push(`${quoteTab(TABS.messages)}!A1:Z1`)
-    if (job.reorder?.length) ranges.push(`${quoteTab(TABS.reorder)}!A1:Z1`)
+    const needMessages = !!(job.messages?.length || job.rows?.some(r => r.tab === 'messages'))
+    const needReorder = !!(job.reorder?.length || job.rows?.some(r => r.tab === 'reorder'))
+    const ranges = [`${quoteTab(TABS.log)}!${triedUnfenced ? 'A1:Z' : 'A1:Z1'}`]
+    if (needMessages) ranges.push(`${quoteTab(TABS.messages)}!A1:Z1`)
+    if (needReorder) ranges.push(`${quoteTab(TABS.reorder)}!A1:Z1`)
     if (needStock) ranges.push(`${quoteTab(TABS.stock)}!A1:Z`)
     if (needOrders) ranges.push(`${quoteTab(TABS.orders)}!A1:Z`)
-    const grids = await api.batchGet(sheetId, ranges)
+    const grids = await api.batchGet(row.sheet_id, ranges)
     const logGrid = grids.shift() ?? []
-    const receipt = findReceipt(job, logGrid)
-    if (receipt) return receipt
+    if (triedUnfenced) {
+      const receipt = findReceipt(job, logGrid)
+      if (receipt) return receipt
+    }
     const view: SheetView = {
       logHeader: logGrid[0] ?? [],
-      messagesHeader: job.messages?.length ? (grids.shift() ?? [])[0] ?? [] : [],
-      reorderHeader: job.reorder?.length ? (grids.shift() ?? [])[0] ?? [] : [],
+      messagesHeader: needMessages ? (grids.shift() ?? [])[0] ?? [] : [],
+      reorderHeader: needReorder ? (grids.shift() ?? [])[0] ?? [] : [],
       stock: needStock ? grids.shift() ?? [] : null,
       orders: needOrders ? grids.shift() ?? [] : null,
     }
     const { commit, result } = planWrites(job, view, job.sessionId ? `S${job.sessionId}` : '', op => this.ref(op))
-    await api.commit(sheetId, commit)
-    return result
+    // Save this try's plan before sending it, so whichever try lands, its changes are known.
+    const fence = row.fence ?? newFence()
+    const attempt = row.attempts + 1
+    const plans: Record<string, JobResult> = { ...(row.plans ? JSON.parse(row.plans) : {}), [attempt]: result }
+    this.db.prepare(`UPDATE outbox SET fence = ?, attempts = ?, plans = ? WHERE id = ?`).run(fence, attempt, JSON.stringify(plans), row.id)
+    try {
+      await api.commit(row.sheet_id, { ...commit, fence: { id: fence, value: `${job.op}:${attempt}` } })
+      return result
+    } catch (err) {
+      if (!isFenceTaken(err, fence)) throw err
+      const value = await api.fenceValue(row.sheet_id, fence)
+      if (value !== null && value.startsWith(`${job.op}:`)) {
+        const landed = plans[value.slice(job.op.length + 1)]
+        log.info('job.landed_earlier', { job: row.id, op: job.op, fence: value })
+        return { ...(landed ?? { stock: {}, picked: {}, reorder: [] }), recovered: true }
+      }
+      // Another job's fence has this id (a random clash), or it went away: nothing of this
+      // job was written. Take a new id and try again.
+      this.db.prepare(`UPDATE outbox SET fence = ? WHERE id = ?`).run(newFence(), row.id)
+      throw new SheetError(`fence ${fence} belongs to another write`, null, true)
+    }
   }
+
+  /**
+   * Removes the fences of jobs settled more than FENCE_KEEP_MS ago, when no late copy of
+   * their write can still arrive. Best effort: a failure leaves them for the next run.
+   */
+  async clearOldFences(): Promise<number> {
+    const rows = this.db.prepare(
+      `SELECT o.id, o.fence, o.shop_id, s.sheet_id FROM outbox o JOIN shops s ON s.id = o.shop_id
+       WHERE o.status IN ('done','failed') AND o.fence IS NOT NULL AND o.attempts > 0 AND o.settled_at < ? ORDER BY o.id LIMIT 200`,
+    ).all(this.now() - FENCE_KEEP_MS) as { id: number; fence: number; shop_id: number; sheet_id: string }[]
+    let cleared = 0
+    const bySheet = new Map<string, typeof rows>()
+    for (const r of rows) bySheet.set(r.sheet_id, [...(bySheet.get(r.sheet_id) ?? []), r])
+    const forget = this.db.prepare(`UPDATE outbox SET fence = NULL WHERE id = ?`)
+    for (const [sheetId, list] of bySheet) {
+      try {
+        await this.sheets().clearFences(sheetId, list.map(r => r.fence))
+        this.db.transaction(() => { for (const r of list) forget.run(r.id) })()
+        cleared += list.length
+      } catch (err) {
+        log.warn('fence.clear', { shop: list[0].shop_id, error: String(err) })
+      }
+    }
+    return cleared
+  }
+
+  /**
+   * Jobs saved by the version before receipts have no op and an older format. Each is
+   * rewritten in place, so it keeps its turn in the queue:
+   * - never tried: it runs as it was meant to, in the current format;
+   * - its cell changes landed: that progress stays, and only the rows it hadn't appended go out;
+   * - tried without landing its cells: it may or may not have changed the Sheet (a lost reply
+   *   leaves no trace), so it never runs. A Log row names it for the seller to check by hand.
+   */
+  adoptLegacyJobs(): number {
+    const rows = this.db.prepare(`SELECT id, shop_id, session_id, tries, job FROM outbox WHERE status = 'waiting' AND op IS NULL ORDER BY id`).all() as
+      { id: number; shop_id: number; session_id: number | null; tries: number; job: string }[]
+    for (const r of rows) {
+      let old: LegacyJob | null = null
+      try { old = JSON.parse(r.job) as LegacyJob } catch { /* unreadable: checked by hand */ }
+      const what = describeLegacy(old ?? {})
+      const how: LegacyPlan = !old ? 'check' : old.progress?.updated ? 'carry' : r.tries === 0 ? 'run' : 'check'
+      const op = newOp()
+      const job: Job = { ...legacyJob(old, how, r.session_id, nowText(new Date(this.now())), what), v: JOB_VERSION, op }
+      this.db.prepare(`UPDATE outbox SET op = ?, job = ?, fence = ?, attempts = 0, plans = NULL, tries = 0, next_try_at = ?, last_error = ? WHERE id = ?`)
+        .run(op, JSON.stringify(job), newFence(), this.now(), `from an older version (${how}): ${what}`.slice(0, 500), r.id)
+      if (how === 'check') this.setNotice(r.shop_id, 'Sheet changed: check the Log', 30 * 60000)
+      log.warn('job.legacy', { job: r.id, shop: r.shop_id, what, how })
+    }
+    return rows.length
+  }
+}
+
+/** How long a settled job's fence stays, so a late copy of its write is still refused. */
+export const FENCE_KEEP_MS = 15 * 60 * 1000
+
+interface QueueRow { id: number; job: string; tries: number; session_id: number | null; fence: number | null; attempts: number; plans: string | null; sheet_id: string }
+
+/** A job as the version before receipts saved it. */
+interface LegacyJob {
+  kind?: string
+  stock?: { sku: string; delta?: number; set?: number }[]
+  orders?: { orderNo: string; sku: string; picked?: number | ''; status?: string; note?: string }[]
+  log?: { time?: string; event?: string; sku?: string; order?: string; change?: string; detail?: string; stockSku?: string }[]
+  messages?: Cell[][]
+  reorder?: { sku: string; item: string }[]
+  progress?: { updated?: boolean; logRows?: Cell[][]; reorderRows?: Cell[][]; appended?: string[] }
+}
+
+type LegacyPlan = 'run' | 'carry' | 'check'
+
+const keyed = (canonical: string[], row: Cell[]) => Object.fromEntries(canonical.map((h, i) => [h, row[i] ?? '']))
+
+/** The current-format job for an older one (see adoptLegacyJobs). */
+function legacyJob(old: LegacyJob | null, how: LegacyPlan, sessionId: number | null, now: string, what: string): Omit<Job, 'op'> {
+  if (old && how === 'run') {
+    return {
+      sessionId, kind: old.kind ?? 'legacy', time: old.log?.[0]?.time ?? now,
+      ...(old.stock?.length ? { stock: old.stock.map(s => (s.set !== undefined ? { sku: s.sku, set: s.set } : { sku: s.sku, delta: s.delta ?? 0 })) } : {}),
+      ...(old.orders?.length ? {
+        orders: old.orders.map(o => ({
+          orderNo: o.orderNo, sku: o.sku,
+          ...(o.picked !== undefined ? { setPicked: o.picked } : {}),
+          ...(o.status !== undefined ? { status: o.status } : {}),
+          ...(o.note !== undefined ? { note: o.note } : {}),
+        })),
+      } : {}),
+      ...(old.reorder?.length ? { reorder: old.reorder } : {}),
+      log: (old.log ?? []).map(e => ({ event: e.event ?? '', sku: e.sku ?? '', order: e.order ?? '', change: e.change ?? '', detail: e.detail ?? '', stockSku: e.stockSku })),
+      rows: (old.messages ?? []).map(row => ({ tab: 'messages' as const, values: keyed(HEADERS.messages, row) })),
+    }
+  }
+  if (old && how === 'carry') {
+    // The old version wrote the cells first and then appended Log, Messages and Reorder rows one tab at a time.
+    const p = old.progress ?? {}
+    const done = new Set(p.appended ?? [])
+    const rows: NonNullable<Job['rows']> = [
+      ...(done.has(TABS.log) ? [] : (p.logRows ?? []).map(row => ({ tab: 'log' as const, values: keyed(HEADERS.log, row) }))),
+      ...(done.has(TABS.messages) ? [] : (old.messages ?? []).map(row => ({ tab: 'messages' as const, values: keyed(HEADERS.messages, row) }))),
+      ...(done.has(TABS.reorder) ? [] : (p.reorderRows ?? []).map(row => ({ tab: 'reorder' as const, values: keyed(HEADERS.reorder, row) }))),
+    ]
+    return { sessionId, kind: 'carry', time: old.log?.[0]?.time ?? now, rows, log: [] }
+  }
+  return {
+    sessionId, kind: 'check', time: now,
+    log: [{ event: 'check', sku: '', order: '', change: '', detail: `Not written: an older Tote may or may not have applied "${what}". Check it by hand.` }],
+  }
+}
+
+function describeLegacy(job: LegacyJob): string {
+  const e = job.log?.[0]
+  if (e) return [e.event, e.sku, e.change, e.order].filter(Boolean).join(' ')
+  const m = job.messages?.[0]
+  if (m) return `${job.kind ?? 'note'} ${m[1] ?? ''}`.trim()
+  return job.kind ?? 'a change'
 }

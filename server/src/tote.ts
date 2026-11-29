@@ -4,7 +4,7 @@ import type { DB } from './db.js'
 import { allocate, buildPlan, smartDefault } from './domain/plan.js'
 import { fillCustomer, firstName, sendLink, type NoteInput } from './domain/text.js'
 import { log } from './log.js'
-import { enqueue, newOp, nowText, type Job, type LogEntry, type OrderOp, type Outbox } from './outbox.js'
+import { enqueue, newOp, nowText, type Job, type JobResult, type LogEntry, type OrderOp, type Outbox } from './outbox.js'
 import { randomUUID } from 'node:crypto'
 import { toSheetError, type SheetsApi } from './sheet/api.js'
 import { HeaderError, readOrders, readSettings, readStock, type Settings } from './sheet/read.js'
@@ -28,6 +28,13 @@ interface NoteRow { id: number; order_id: number; message: string; source: 'clau
 
 /** A device that hasn't been seen for this long no longer holds the Sheet's session. */
 const STALE_DEVICE_MS = 10 * 60 * 1000
+/** How long after Finish a repeated Finish gets the same summary, and the lens can refresh it. */
+const FINISHED_KEEP_MS = 10 * 60 * 1000
+
+/** The Reorder list for the lens, from what the Finish write found: lowest On hand first. */
+function reorderNames(result: JobResult): string[] {
+  return [...result.reorder].sort((a, b) => a.onHand - b.onHand).map(r => r.item)
+}
 
 export function dayLabel(day: number | null, dateText: string, now = new Date()): string {
   if (day === null || !Number.isFinite(day)) return dateText
@@ -52,7 +59,19 @@ export class Tote {
     private now = () => Date.now(),
     /** How long Finish waits for its Sheet write, so the lens shows what Reorder got. */
     private finishWaitMs = 8000,
-  ) {}
+  ) {
+    outbox.onDone = (job, result) => this.jobDone(job, result)
+  }
+
+  /** When the Finish write lands, even after Finish answered, the summary takes the Reorder list it found. */
+  private jobDone(job: Job, result: JobResult) {
+    if (job.kind !== 'finish' || !job.sessionId || result.partial) return
+    const row = this.db.prepare(`SELECT summary FROM sessions WHERE id = ?`).get(job.sessionId) as { summary: string | null } | undefined
+    if (!row?.summary) return
+    const summary = JSON.parse(row.summary) as Summary
+    summary.reorder = reorderNames(result)
+    this.db.prepare(`UPDATE sessions SET summary = ?, version = version + 1 WHERE id = ?`).run(JSON.stringify(summary), job.sessionId)
+  }
 
   // ---------- shops ----------
 
@@ -290,8 +309,12 @@ export class Tote {
 
     const lines = this.pickLines(pick.id)
     const alloc = allocate(lines.map(l => ({ id: l.id, need: l.qty - l.picked_before })), n)
-    const touchedOrders = new Set(lines.map(l => l.order_id))
-    this.db.transaction(() => {
+    const touchedOrders = [...new Set(lines.map(l => l.order_id))]
+    // The same count again changes nothing. This also makes a retried request safe when the
+    // server stopped after saving the short but before it could answer.
+    const repeat = pick.status === 'short' && pick.found === n
+    const drafts: { orderId: number; attempt: string }[] = []
+    if (!repeat) this.db.transaction(() => {
       const setLine = this.db.prepare(`UPDATE lines SET picked_now = ? WHERE id = ?`)
       const job: Job = { op: newOp(), sessionId: session.id, kind: 'short', time: nowText(new Date(this.now())), orders: [], log: [] }
       for (const l of lines) {
@@ -309,22 +332,25 @@ export class Tote {
         stockSku: pick.known ? pick.sku : undefined,
       })
       this.db.prepare(`UPDATE picks SET status = 'short', found = ?, last_op = NULL WHERE id = ?`).run(n, pick.id)
+      // Notes change with the allocation, in this same transaction: a note drafted for the old
+      // count can't outlive it, even if the server stops right after.
+      for (const orderId of touchedOrders) {
+        if (this.orderIsShort(orderId)) {
+          const attempt = this.markDrafting(orderId)
+          if (attempt) drafts.push({ orderId, attempt })
+        } else {
+          this.db.prepare(`DELETE FROM notes WHERE order_id = ? AND status IN ('drafting','ready')`).run(orderId)
+        }
+      }
       this.bump(session.id)
       enqueue(this.db, device.shopId, job, this.now())
     })()
-    this.outbox.wake(device.shopId)
+    if (!repeat) this.outbox.wake(device.shopId)
+    for (const d of drafts) this.dispatchDraft(session.id, d.orderId, d.attempt)
 
-    const drafting: string[] = []
-    for (const orderId of touchedOrders) {
-      const order = this.db.prepare(`SELECT * FROM orders WHERE id = ?`).get(orderId) as OrderRowDb
-      if (this.orderIsShort(orderId)) {
-        drafting.push(order.order_no)
-        this.startDraft(session.id, orderId)
-      } else {
-        this.db.prepare(`DELETE FROM notes WHERE order_id = ? AND status IN ('drafting','ready')`).run(orderId)
-      }
-    }
-    log.info('pick.short', { shop: device.shopId, session: session.id, pick: pick.id, found: n, need: pick.need })
+    const drafting = touchedOrders.filter(id => this.orderIsShort(id))
+      .map(id => (this.db.prepare(`SELECT order_no FROM orders WHERE id = ?`).get(id) as { order_no: string }).order_no)
+    log.info('pick.short', { shop: device.shopId, session: session.id, pick: pick.id, found: n, need: pick.need, repeat })
     const result: ShortResult = {
       item: pick.item, found: n, need: pick.need,
       orders: lines.map(l => ({ orderNo: l.order_no, got: alloc.get(l.id) ?? 0, qty: l.qty - l.picked_before })),
@@ -362,9 +388,14 @@ export class Tote {
     return { shop: shop.s.shopName, order: order.order_no, missing, shipping_now: shipping, restock_promise: shop.s.restockPromise }
   }
 
-  private startDraft(sessionId: number, orderId: number) {
+  /**
+   * Sets the order's note to a new draft attempt (or creates it), dropping any text drafted
+   * before. Runs inside the transaction that changes what the note is about. Returns the
+   * attempt id to draft with, or null when the note was already approved.
+   */
+  private markDrafting(orderId: number): string | null {
     const existing = this.db.prepare(`SELECT * FROM notes WHERE order_id = ?`).get(orderId) as NoteRow | undefined
-    if (existing?.status === 'approved') return
+    if (existing?.status === 'approved') return null
     // Each draft attempt gets its own id; only the latest attempt may fill the note.
     const attempt = randomUUID()
     if (existing) {
@@ -372,6 +403,16 @@ export class Tote {
     } else {
       this.db.prepare(`INSERT INTO notes (order_id, status, gen, attempt) VALUES (?, 'drafting', 1, ?)`).run(orderId, attempt)
     }
+    return attempt
+  }
+
+  private startDraft(sessionId: number, orderId: number) {
+    const attempt = this.markDrafting(orderId)
+    if (attempt) this.dispatchDraft(sessionId, orderId, attempt)
+  }
+
+  /** Asks Claude for the note after the attempt is saved. A server restart picks it up again in resumeDrafts. */
+  private dispatchDraft(sessionId: number, orderId: number, attempt: string) {
     const input = this.noteInput(orderId)
     const p = this.ai.draftNote(input).then(res => {
       const note = this.db.prepare(`SELECT * FROM notes WHERE order_id = ?`).get(orderId) as NoteRow | undefined
@@ -417,6 +458,7 @@ export class Tote {
     const status = shortLines.length ? 'short' : 'packed'
     const sheetStatus = status === 'short' ? 'Short' : 'Packed'
     const detail = shortLines.length ? `Short: ${shortLines.map(l => `${l.qty - l.picked_before - l.picked_now} ${l.item}`).join(', ')}` : 'Packed'
+    let draft: string | null = null
     this.db.transaction(() => {
       const job: Job = {
         op: newOp(),
@@ -430,12 +472,13 @@ export class Tote {
         log: [{ event: 'packed', sku: '', order: order.order_no, change: '', detail }],
       }
       this.db.prepare(`UPDATE orders SET status = ? WHERE id = ?`).run(status, orderId)
+      // An order left with nothing picked still gets a note, if it doesn't have one.
+      if (status === 'short' && !this.db.prepare(`SELECT 1 FROM notes WHERE order_id = ?`).get(orderId)) draft = this.markDrafting(orderId)
       this.bump(session.id)
       enqueue(this.db, device.shopId, job, this.now())
     })()
     this.outbox.wake(device.shopId)
-    // An order left with nothing picked still gets a note, if it doesn't have one.
-    if (status === 'short' && !this.db.prepare(`SELECT 1 FROM notes WHERE order_id = ?`).get(orderId)) this.startDraft(session.id, orderId)
+    if (draft) this.dispatchDraft(session.id, orderId, draft)
     log.info('order.packed', { shop: device.shopId, session: session.id, order: order.order_no, status })
     return this.state(device)
   }
@@ -497,7 +540,14 @@ export class Tote {
    * Reorder tab got. If the Sheet is slow, the lens shows the session's own estimate.
    */
   async finish(device: Device): Promise<{ summary: Summary; state: StateResponse }> {
-    const session = this.requireSession(device)
+    const session = this.sessionFor(device)
+    if (!session) {
+      // Finish again just after it went through (say, its answer was lost and the server
+      // restarted): answer with the same summary instead of "no session".
+      const last = this.lastFinished(device)
+      if (last) return { summary: last, state: { ...this.state(device), summary: last } }
+      throw new ToteError(409, 'no_session', 'No session open. Tap to start')
+    }
     if (session.phase !== 'packing') throw new ToteError(409, 'not_packing')
     const summary = this.summary(session.id)
     const picks = this.picks(session.id)
@@ -517,13 +567,20 @@ export class Tote {
     this.outbox.wake(device.shopId)
     this.previewCache.delete(device.shopId)
     const done = this.finishWaitMs > 0 ? await this.outbox.waitFor(queued.id, this.finishWaitMs) : this.outbox.jobState(queued.id)
-    if (done?.status === 'done' && done.result && !done.result.fromReceipt) {
-      summary.reorder = [...done.result.reorder].sort((a, b) => a.onHand - b.onHand).map(r => r.item)
-      this.db.prepare(`UPDATE sessions SET summary = ? WHERE id = ?`).run(JSON.stringify(summary), session.id)
-    }
-    log.info('session.finish', { shop: device.shopId, session: session.id, sheet: done?.status ?? 'unknown', ...summary })
+    // When the write has landed, jobDone already put its Reorder list in the saved summary.
+    const saved = (this.db.prepare(`SELECT summary FROM sessions WHERE id = ?`).get(session.id) as { summary: string }).summary
+    const final = JSON.parse(saved) as Summary
+    log.info('session.finish', { shop: device.shopId, session: session.id, sheet: done?.status ?? 'unknown', ...final })
     const state = this.state(device)
-    return { summary, state: { ...state, summary } }
+    return { summary: final, state: { ...state, summary: final } }
+  }
+
+  /** This device's last finished session's summary, for a while after Finish. */
+  private lastFinished(device: Device): Summary | null {
+    const row = this.db.prepare(
+      `SELECT summary FROM sessions WHERE shop_id = ? AND device_id = ? AND phase = 'done' AND summary IS NOT NULL AND finished_at >= ? ORDER BY id DESC LIMIT 1`,
+    ).get(device.shopId, device.id, this.now() - FINISHED_KEEP_MS) as { summary: string } | undefined
+    return row ? JSON.parse(row.summary) as Summary : null
   }
 
   // ---------- state ----------
@@ -542,6 +599,7 @@ export class Tote {
         counts: { picks: 0, picksDone: 0, picksOpen: 0, orders: 0, ordersHandled: 0 },
         preview: this.previewCache.get(device.shopId)?.preview ?? null,
         picks: [], orders: [], notes: [], summary: null,
+        lastSummary: this.lastFinished(device),
       }
     }
     const picks = this.picks(session.id)

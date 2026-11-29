@@ -31,6 +31,11 @@ export class MemorySheets implements SheetsApi {
   outageUntil = 0
   /** The next N commits are applied, then fail as if the reply was lost on the network. */
   loseReplies = 0
+  /** The next N commits fail at once as a network error, but reach the Sheet later, when deliverDelayed() runs. */
+  delayNext = 0
+  readonly delayed: Commit[] = []
+  /** Fences (developer metadata ids) and their values. */
+  readonly fences = new Map<number, string>()
 
   private maybeFail(op: string) {
     if (Date.now() < this.outageUntil) throw new SheetError('network unreachable (simulated outage)', null, true)
@@ -101,7 +106,32 @@ export class MemorySheets implements SheetsApi {
   async commit(_id: string, change: Commit) {
     this.calls.push({ op: 'commit', args: change })
     this.maybeFail('commit')
-    // All or nothing, like spreadsheets.batchUpdate: check every tab first.
+    if (this.delayNext > 0) {
+      this.delayNext--
+      this.delayed.push(structuredClone(change))
+      throw new SheetError('socket hang up (request still on its way)', null, true)
+    }
+    await this.apply(change)
+    if (this.loseReplies > 0) {
+      this.loseReplies--
+      throw new SheetError('socket hang up (reply lost after the write landed)', null, true)
+    }
+  }
+
+  /** Lets delayed commits reach the Sheet now, in order. Returns how many Sheets accepted. */
+  async deliverDelayed(): Promise<number> {
+    let landed = 0
+    for (const c of this.delayed.splice(0)) {
+      try { await this.apply(c); landed++ } catch { /* refused, like Sheets would */ }
+    }
+    return landed
+  }
+
+  private async apply(change: Commit) {
+    // All or nothing, like spreadsheets.batchUpdate: check the fence and every tab first.
+    if (change.fence && this.fences.has(change.fence.id)) {
+      throw new SheetError(`Invalid requests[0].createDeveloperMetadata: Cannot add developer metadata with ID [${change.fence.id}] because developer metadata with that ID already exists.`, 400, false)
+    }
     for (const c of change.cells) this.tab(c.tab)
     for (const a of change.appends) this.tab(a.tab)
     for (const c of change.cells) {
@@ -112,10 +142,19 @@ export class MemorySheets implements SheetsApi {
       r[c.col] = c.value ?? ''
     }
     for (const a of change.appends) if (a.rows.length) await this.appendNow(a.tab, a.rows)
-    if (this.loseReplies > 0) {
-      this.loseReplies--
-      throw new SheetError('socket hang up (reply lost after the write landed)', null, true)
-    }
+    if (change.fence) this.fences.set(change.fence.id, change.fence.value)
+  }
+
+  async fenceValue(_id: string, id: number) {
+    this.calls.push({ op: 'fenceValue', args: id })
+    this.maybeFail('fenceValue')
+    return this.fences.get(id) ?? null
+  }
+
+  async clearFences(_id: string, ids: number[]) {
+    this.calls.push({ op: 'clearFences', args: ids })
+    this.maybeFail('clearFences')
+    for (const id of ids) this.fences.delete(id)
   }
 
   private async appendNow(tab: string, rows: Grid) {

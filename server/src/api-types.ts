@@ -85,6 +85,11 @@ export interface StateResponse {
   orders: OrderView[]
   notes: NoteView[]
   summary: Summary | null
+  /**
+   * In the ready phase, for 10 minutes after Finish: that session's summary, with the Reorder
+   * list its Sheet write found once the write lands. The finished screen refreshes from it.
+   */
+  lastSummary?: Summary | null
   /** A failure the lens should show, already worded for it. */
   notice: string | null
   unsaved: { waiting: number; oldestAgeSec: number }
@@ -120,4 +125,5 @@ export interface ApiError {
 // POST /api/orders/:id/packed          -> StateResponse
 // POST /api/notes/:id/approve          -> StateResponse | 409 { error:'drafting', message:'Drafting the note...' }
 // POST /api/notes/:id/skip             -> StateResponse
-// POST /api/session/finish             -> { summary: Summary, state: StateResponse } (waits up to ~8 s for the Sheet)
+// POST /api/session/finish             -> { summary: Summary, state: StateResponse } (waits up to ~8 s for the Sheet;
+//                                         a repeat within 10 min of a Finish that went through gets the same summary)

@@ -21,7 +21,7 @@ function server(opts: { sheetId?: string; sheets?: FakeSheets } = {}) {
   const now = () => clock.t
   const outbox = new Outbox(db, () => sheets, now)
   outbox.wake = () => {}
-  const tote = new Tote(db, () => sheets, outbox, ai, now)
+  const tote = new Tote(db, () => sheets, outbox, ai, now, 0)
   const pairing = new Pairing(db, now)
   const app = createApp({
     tote, pairing, ai,
@@ -162,8 +162,8 @@ describe('glasses API', () => {
     const t = await pair(app)
     const s = await (await app.request('/api/session/start', { method: 'POST', ...auth(t) })).json() as { picks: { id: number; sku: string }[] }
     const mug = s.picks.find(p => p.sku === 'MUG-BLU')!
-    const post = (key: string) => app.request(`/api/picks/${mug.id}/short`, {
-      method: 'POST', body: JSON.stringify({ found: 2 }),
+    const post = (key: string, found = 2) => app.request(`/api/picks/${mug.id}/short`, {
+      method: 'POST', body: JSON.stringify({ found }),
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t}`, 'Idempotency-Key': key },
     })
     const shortJobs = () => (db.prepare(`SELECT COUNT(*) n FROM outbox WHERE job LIKE '%"kind":"short"%'`).get() as { n: number }).n
@@ -172,9 +172,47 @@ describe('glasses API', () => {
     expect(a.status).toBe(200)
     expect(await b.text()).toBe(await a.clone().text())
     expect(shortJobs()).toBe(1)
-    const c = await post('confirm-2') // a deliberate recount gets a new key and runs
+    const c = await post('confirm-2', 1) // a deliberate recount gets a new key and runs
     expect(c.status).toBe(200)
     expect(shortJobs()).toBe(2)
+    const d = await post('confirm-3', 1) // the same count again changes nothing
+    expect(d.status).toBe(200)
+    expect(shortJobs()).toBe(2)
+  })
+
+  it('does not repeat a short or a finish when the server stopped before saving the answer', async () => {
+    const { app, db } = server()
+    const t = await pair(app)
+    const s = await (await app.request('/api/session/start', { method: 'POST', ...auth(t) })).json() as { picks: { id: number; sku: string }[] }
+    const mug = s.picks.find(p => p.sku === 'MUG-BLU')!
+    const short = (key: string) => app.request(`/api/picks/${mug.id}/short`, {
+      method: 'POST', body: JSON.stringify({ found: 2 }),
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t}`, 'Idempotency-Key': key },
+    })
+    const count = (kind: string) => (db.prepare(`SELECT COUNT(*) n FROM outbox WHERE job LIKE ?`).get(`%"kind":"${kind}"%`) as { n: number }).n
+    const first = await short('k-short')
+    expect(first.status).toBe(200)
+    // The server stopped after the short was saved but before its answer was: the saved answer is gone.
+    db.prepare(`DELETE FROM actions`).run()
+    const retry = await short('k-short')
+    expect(retry.status).toBe(200)
+    expect((await retry.json() as { result: { found: number } }).result.found).toBe(2)
+    expect(count('short')).toBe(1)
+    expect((db.prepare(`SELECT COUNT(*) n FROM notes`).get() as { n: number }).n).toBe(1)
+
+    for (const p of s.picks.filter(p => p.sku !== 'MUG-BLU')) {
+      await app.request(`/api/picks/${p.id}/toggle`, { method: 'POST', body: JSON.stringify({ to: 'picked' }), headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t}` } })
+    }
+    expect((await app.request('/api/session/pack', { method: 'POST', ...auth(t) })).status).toBe(200)
+    const finish = () => app.request('/api/session/finish', { method: 'POST', headers: { Authorization: `Bearer ${t}`, 'Idempotency-Key': 'k-finish' } })
+    const done = await finish()
+    expect(done.status).toBe(200)
+    const summary = (await done.json() as { summary: unknown }).summary
+    db.prepare(`DELETE FROM actions`).run()
+    const again = await finish()
+    expect(again.status).toBe(200)
+    expect((await again.json() as { summary: unknown }).summary).toEqual(summary)
+    expect(count('finish')).toBe(1)
   })
 
   it('answers /health', async () => {

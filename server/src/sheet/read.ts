@@ -25,6 +25,8 @@ export interface OrderRow {
   qty: number
   status: string
   picked: number
+  /** What tells this row apart wherever a sort moves it: every cell except Status, Picked and Note, which Tote writes. */
+  print: string
 }
 
 export interface Settings {
@@ -106,8 +108,16 @@ export function readStock(grid: Grid): { cols: StockCols; rows: StockRow[] } {
   return { cols, rows }
 }
 
+/** A row's cells as text, with the columns Tote writes left out. */
+function printOf(r: Cell[], own: Set<number>): string {
+  const vals = r.map((c, j) => (own.has(j) ? '' : norm(c)))
+  while (vals.length && vals[vals.length - 1] === '') vals.pop()
+  return JSON.stringify(vals)
+}
+
 export function readOrders(grid: Grid): { cols: OrderCols; rows: OrderRow[] } {
   const cols = orderColumns(grid[0] ?? [])
+  const own = new Set([cols.status, cols.picked, cols.note].filter((c): c is number => c !== undefined))
   const rows: OrderRow[] = []
   for (let i = 1; i < grid.length; i++) {
     const r = grid[i] ?? []
@@ -126,6 +136,7 @@ export function readOrders(grid: Grid): { cols: OrderCols; rows: OrderRow[] } {
       qty: Math.max(0, Math.round(toNumber(r[cols.qty]) ?? 0)),
       status: cols.status !== undefined ? text(r[cols.status]) : '',
       picked: cols.picked !== undefined ? Math.max(0, Math.round(toNumber(r[cols.picked]) ?? 0)) : 0,
+      print: printOf(r, own),
     })
   }
   return { cols, rows }
