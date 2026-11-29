@@ -1,0 +1,14 @@
+{
+  "package_id": "in.humanespace.tote",
+  "edition": "202601",
+  "name": "Tote",
+  "version": "0.1.0",
+  "min_app_version": "2.0.0",
+  "min_sdk_version": "0.0.16",
+  "entrypoint": "index.html",
+  "permissions": [
+    { "name": "g2-microphone", "desc": "Hears the count you say on the short-shelf screen, for up to 6 seconds." },
+    { "name": "network", "desc": "Talks to the Tote server, which reads and writes your Google Sheet.", "whitelist": ["http://127.0.0.1:8787"] }
+  ],
+  "supported_languages": ["en"]
+}
