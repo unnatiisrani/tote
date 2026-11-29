@@ -69,7 +69,8 @@ export function readyFrame(state: StateResponse | null, message: string | null):
     return { header, body: ['Last session finished.', '', 'Tap to start picking', ...extra] }
   }
   if (!p || p.orders === 0) {
-    return { header, body: ['No open orders in the Sheet.', 'Tap to check again', ...extra] }
+    // A demo shop that's all done offers its sample orders again.
+    return { header, body: ['No open orders in the Sheet.', state.shop.demo ? 'Tap to reset the sample shop' : 'Tap to check again', ...extra] }
   }
   return {
     header,

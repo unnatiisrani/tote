@@ -393,6 +393,7 @@ export class App {
     if (!s) return this.loadReady(null)
     const resume = s.phase === 'picking' || s.phase === 'packing'
     const afterDone = s.phase === 'done' && !s.preview
+    if (!resume && !afterDone && s.shop.demo && s.preview?.orders === 0) return this.resetSample()
     if (!resume && !afterDone && (!s.preview || s.preview.orders === 0)) return this.loadReady(null)
     this.starting = true
     this.go({ kind: 'ready', message: resume ? 'Resuming...' : 'Reading the Sheet...' })
@@ -416,6 +417,25 @@ export class App {
         return
       }
       this.go({ kind: 'ready', message: err instanceof ApiFailure && err.kind === 'network' ? 'Tap to try again' : errorText(err) })
+    } finally {
+      this.starting = false
+    }
+  }
+
+  /** Demo mode, with every order done: the server puts the sample shop back for another run. */
+  private async resetSample(): Promise<void> {
+    this.starting = true
+    this.go({ kind: 'ready', message: 'Resetting the sample shop...' })
+    try {
+      const res = await this.api.resetSample(newActionKey())
+      this.setOffline(false)
+      this.applyState(res, true)
+      this.go({ kind: 'ready', message: 'Sample shop reset' })
+    } catch (err) {
+      if (this.isAuth(err)) return
+      const network = err instanceof ApiFailure && err.kind === 'network'
+      if (network) this.setOffline(true)
+      this.go({ kind: 'ready', message: network ? 'Tap to try again' : errorText(err) })
     } finally {
       this.starting = false
     }

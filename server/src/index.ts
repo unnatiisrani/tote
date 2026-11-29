@@ -33,6 +33,7 @@ const outbox = new Outbox(db, sheets)
 const claude = new ClaudeAi(env.anthropicApiKey)
 const ai = demo ? new CappedAi(claude, env.claudePerHour, env.claudePerDay) : claude
 const tote = new Tote(db, sheets, outbox, ai)
+tote.demo = !!demo
 const pairing = new Pairing(db)
 const newShops = new Throttle(30)
 const app = createApp({
@@ -52,6 +53,12 @@ const app = createApp({
         throw err
       }
     },
+    reset: sheetId => {
+      const shop = demo.shops.get(sheetId)
+      if (!shop) return false
+      demo.reset(shop)
+      return true
+    },
   } : undefined,
 })
 
@@ -63,7 +70,7 @@ if (env.staticDir) {
 if (demo) {
   const qr = env.qrPng && existsSync(env.qrPng) ? readFileSync(env.qrPng) : null
   if (qr) app.get('/qr.png', c => c.body(qr, 200, { 'content-type': 'image/png', 'cache-control': 'public, max-age=3600' }))
-  mountDemo(app, { sheets: demo, db, appUrl: `${env.publicBaseUrl}/app/`, hasQr: !!qr })
+  mountDemo(app, { sheets: demo, appUrl: `${env.publicBaseUrl}/app/`, hasQr: !!qr })
 }
 
 if (memory) {

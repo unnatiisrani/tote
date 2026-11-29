@@ -16,7 +16,7 @@ A hosted copy runs in demo mode at **https://tote-245606453298.us-central1.run.a
 
 ![QR code for the hosted Tote app](docs/try-qr.png)
 
-Demo shops live in memory and vanish when the server restarts; the glasses then pair again by themselves. Claude calls are capped at 120 an hour and 600 a day. Past the cap, notes use the built-in fallback text and spoken counts aren't understood, so scroll to set the count instead. Like the rest of Tote, the hosted demo was tested only in the simulator.
+The live view is read-only. To run the demo again, finish, then close Tote and open it again: with every order done, the start screen offers to reset the sample shop, and only those glasses can. Demo shops live in memory and vanish when the server restarts; the glasses then pair again by themselves. Claude calls are capped at 120 an hour and 600 a day. Past the cap, notes use the built-in fallback text and spoken counts aren't understood, so scroll to set the count instead. Like the rest of Tote, the hosted demo was tested only in the simulator.
 
 ## What it does
 
@@ -157,7 +157,7 @@ cd server && SHEETS_MEMORY=1 SHEET_ID=memory DATABASE_PATH=/tmp/tote-dev.db npm 
 
 ### Hosting the demo
 
-`DEMO_MODE=1` gives each paired device its own in-memory sample shop, with no Google account or service account on the server. The server then also serves the glasses app from `STATIC_DIR` at `/app/`, a start page at `/`, and a live view of each demo shop's tabs at `/demo/<code>`. The `Dockerfile` builds that image, with whisper.cpp and its `base.en` model inside for speech. It copies `glasses/dist`, so build the glasses app for the server's HTTPS origin first; that origin must also be in `glasses/app.json`'s network whitelist. This is how the hosted copy runs on Cloud Run:
+`DEMO_MODE=1` gives each paired device its own in-memory sample shop, with no Google account or service account on the server. The server then also serves the glasses app from `STATIC_DIR` at `/app/`, a start page at `/`, and a read-only live view of each demo shop's tabs at `/demo/<code>`. Only the paired glasses can reset their shop's sample data, between sessions (`POST /api/demo/reset`). The `Dockerfile` builds that image, with whisper.cpp and its `base.en` model inside for speech. It copies `glasses/dist`, so build the glasses app for the server's HTTPS origin first; that origin must also be in `glasses/app.json`'s network whitelist. This is how the hosted copy runs on Cloud Run:
 
 ```sh
 cd glasses && VITE_SERVER_URL=https://<service-url> npm run pack

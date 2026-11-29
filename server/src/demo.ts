@@ -5,7 +5,6 @@
 import { randomInt } from 'node:crypto'
 import type { Hono } from 'hono'
 import type { Ai } from './ai.js'
-import type { DB } from './db.js'
 import { fallbackNote, type NoteInput } from './domain/text.js'
 import { log } from './log.js'
 import { SheetError, type Cell, type Commit, type Grid, type SheetsApi } from './sheet/api.js'
@@ -146,7 +145,6 @@ const STYLE = `
   th { background: #8882; } td.changed { background: var(--mark); transition: background 2s; }
   .tabs { display: flex; flex-wrap: wrap; gap: 24px; } .tab { overflow-x: auto; max-width: 100%; }
   .shops a { display: inline-block; margin: 0 10px 8px 0; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; text-decoration: none; }
-  button { font: inherit; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line); background: #8881; cursor: pointer; }
   .steps li { margin-bottom: 8px; } img.qr { width: 180px; height: 180px; image-rendering: pixelated; background: #fff; padding: 8px; border-radius: 8px; }
 `
 
@@ -157,7 +155,6 @@ function page(title: string, body: string): string {
 
 export interface DemoRoutes {
   sheets: DemoSheets
-  db: DB
   /** The address of the glasses web app on this server, such as https://…/app/ */
   appUrl: string
   /** True when a QR code image of appUrl is served at /qr.png */
@@ -165,11 +162,12 @@ export interface DemoRoutes {
   now?: () => number
 }
 
-/** The landing page, each demo shop's live view, and its reset button. */
+/**
+ * The landing page and each demo shop's live view. Anyone can watch; nothing here changes a shop.
+ * Only the glasses paired with a shop can put its sample data back (POST /api/demo/reset).
+ */
 export function mountDemo(app: Hono<any>, d: DemoRoutes) {
   const now = d.now ?? (() => Date.now())
-  const shopIdOf = (shop: DemoShop) =>
-    (d.db.prepare(`SELECT id FROM shops WHERE sheet_id = ?`).get(shop.sheetId) as { id: number } | undefined)?.id
 
   app.get('/', c => {
     const shops = [...d.sheets.shops.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 24)
@@ -189,6 +187,7 @@ export function mountDemo(app: Hono<any>, d: DemoRoutes) {
       ${list}
       <h2>How to use it</h2>
       <p>Tap to start picking. Tap marks an item picked; tap again undoes it. Hold on an item to report a short shelf, then scroll or say the count you found. After picking, pack each order and approve or skip the customer message Claude drafted for any order that's short. Double-tap closes Tote.</p>
+      <p>To run it again, finish, then close Tote and open it again. With no open orders left, its start screen offers to put the sample data back.</p>
       <p class="dim">Demo shops live in memory and disappear when the server restarts. Source: <a href="https://github.com/deedleedo/tote">github.com/deedleedo/tote</a></p>`))
   })
 
@@ -199,28 +198,13 @@ export function mountDemo(app: Hono<any>, d: DemoRoutes) {
     return c.json({ code: shop.code, title: shop.sheet.title, tabs })
   })
 
-  app.post('/demo/:code/reset', c => {
-    const shop = d.sheets.byCode(c.req.param('code'))
-    if (!shop) return c.json({ error: 'not_found' }, 404)
-    const shopId = shopIdOf(shop)
-    if (shopId !== undefined) {
-      const open = d.db.prepare(`SELECT 1 FROM sessions WHERE shop_id = ? AND phase IN ('picking','packing')`).get(shopId)
-      const waiting = d.db.prepare(`SELECT 1 FROM outbox WHERE shop_id = ? AND status = 'waiting'`).get(shopId)
-      if (open || waiting) return c.json({ error: 'busy', message: 'Finish the session on the glasses first.' }, 409)
-    }
-    d.sheets.reset(shop)
-    log.info('demo.reset', { code: shop.code })
-    return c.json({ ok: true })
-  })
-
   app.get('/demo/:code', c => {
     const shop = d.sheets.byCode(c.req.param('code'))
     if (!shop) return c.html(page('Tote demo', `<h1>No demo shop ${esc(c.req.param('code'))}</h1><p>It may have gone when the server restarted. Open Tote again on the glasses to get a new one, then pick it on the <a href="/">start page</a>.</p>`), 404)
     return c.html(page(`Tote demo ${shop.code}`, `
       <p><a href="/">← Tote</a></p>
       <h1>Demo shop ${esc(shop.code)} <span class="dim" style="font-size:14px;font-weight:400">· live, refreshes every 2 seconds</span></h1>
-      <p class="dim">This is the shop's Sheet. Tote reads Stock and Orders, writes On hand, Status, Picked and Note, and adds rows to Messages, Log and Reorder. Changed cells flash yellow.
-      <button id="reset">Reset sample data</button> <span id="msg"></span></p>
+      <p class="dim">This is the shop's Sheet, read-only. Tote reads Stock and Orders, writes On hand, Status, Picked and Note, and adds rows to Messages, Log and Reorder. Changed cells flash yellow. To run the demo again, finish on the glasses, then close Tote and open it again: its start screen offers to put the sample data back.</p>
       <div class="tabs" id="tabs">Loading…</div>
       <script>
         const code = ${JSON.stringify(shop.code)};
@@ -243,12 +227,6 @@ export function mountDemo(app: Hono<any>, d: DemoRoutes) {
             last = next;
           } catch (e) { /* try again on the next tick */ }
         }
-        document.getElementById('reset').onclick = async () => {
-          const res = await fetch('/demo/' + code + '/reset', { method: 'POST' });
-          const body = await res.json().catch(() => ({}));
-          document.getElementById('msg').textContent = res.ok ? 'Sample data restored.' : (body.message || 'Could not reset.');
-          last = {}; load();
-        };
         load(); setInterval(load, 2000);
       </script>`))
   })

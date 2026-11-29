@@ -20,6 +20,7 @@ function demoServer() {
   const outbox = new Outbox(db, () => sheets)
   outbox.wake = () => {}
   const tote = new Tote(db, () => sheets, outbox, ai, undefined, 0)
+  tote.demo = true
   const pairing = new Pairing(db)
   const app = createApp({
     tote, pairing, ai,
@@ -28,9 +29,16 @@ function demoServer() {
     publicBaseUrl: 'https://tote.example.com',
     sheetId: '',
     serviceAccountEmail: '',
-    demo: { create: async () => tote.connectSheet(sheets.create().sheetId, false) },
+    demo: {
+      create: async () => tote.connectSheet(sheets.create().sheetId, false),
+      reset: id => {
+        const shop = sheets.shops.get(id)
+        if (shop) sheets.reset(shop)
+        return !!shop
+      },
+    },
   })
-  mountDemo(app, { sheets, db, appUrl: 'https://tote.example.com/app/', hasQr: false })
+  mountDemo(app, { sheets, appUrl: 'https://tote.example.com/app/', hasQr: false })
   const drain = async () => {
     for (const { id } of db.prepare(`SELECT id FROM shops`).all() as { id: number }[]) {
       for (let i = 0; i < 50 && (await outbox.runOnce(id)) !== 'empty'; i++) { /* every queued write */ }
@@ -96,22 +104,70 @@ describe('demo mode', () => {
     expect((await app.request('/demo/ZZZZ/sheet.json')).status).toBe(404)
   })
 
-  it('resets the sample data, but not while a session is open on the glasses', async () => {
+  it("keeps the public pages read-only: a visitor can't clear a finished shop's results", async () => {
     const { app, sheets } = demoServer()
     const a = await (await app.request('/api/pair/start', { method: 'POST' })).json() as Paired
     const code = a.sheetTitle.slice(-4)
     const sheet = sheets.byCode(code)!.sheet
-    const stock = sheet.tab(TABS.stock)
-    stock[1][sheet.col(TABS.stock, 'On hand')] = 99
+    const onHand = sheet.col(TABS.stock, 'On hand')
+    sheet.tab(TABS.stock)[1][onHand] = 99
     sheet.tab(TABS.log).push(['x'])
-    expect((await app.request(`/demo/${code}/reset`, { method: 'POST' })).status).toBe(200)
-    expect(sheet.tab(TABS.stock)[1][sheet.col(TABS.stock, 'On hand')]).not.toBe(99)
-    expect(sheet.rows(TABS.log)).toHaveLength(0)
+    // The results stay as the glasses left them, whatever a visitor sends.
+    const reset = await app.request(`/demo/${code}/reset`, { method: 'POST' })
+    expect(reset.status).toBe(404)
+    expect(sheet.tab(TABS.stock)[1][onHand]).toBe(99)
+    expect(sheet.rows(TABS.log)).toHaveLength(1)
+    const live = await (await app.request(`/demo/${code}`)).text()
+    expect(live).not.toContain('<button')
+    expect(live).not.toContain('/reset')
+  })
 
+  it("lets only the paired glasses put their own shop's sample data back, between sessions", async () => {
+    const { app, sheets, drain } = demoServer()
+    const a = await (await app.request('/api/pair/start', { method: 'POST' })).json() as Paired
+    const b = await (await app.request('/api/pair/start', { method: 'POST' })).json() as Paired
+    const sheetA = sheets.byCode(a.sheetTitle.slice(-4))!.sheet
+    const sheetB = sheets.byCode(b.sheetTitle.slice(-4))!.sheet
+    const ready = await (await app.request('/api/state', auth(a.token))).json() as { shop: { demo?: boolean } }
+    expect(ready.shop.demo).toBe(true)
+
+    // Shop A runs a session: one pick lands, and every order is packed.
+    const s = await (await app.request('/api/session/start', post(a.token))).json() as { sessionId: number; picks: { id: number; sku: string }[] }
+    // A reset needs the session finished first.
+    const open = await app.request('/api/demo/reset', post(a.token))
+    expect(open.status).toBe(409)
+    expect(await open.json()).toEqual({ error: 'busy', message: 'Finish the session first' })
+    for (const p of s.picks) expect((await app.request(`/api/picks/${p.id}/toggle`, post(a.token, { to: 'picked' }))).status).toBe(200)
+    await drain()
+    expect((await app.request('/api/session/pack', post(a.token, { sessionId: s.sessionId }))).status).toBe(200)
+    const packing = await (await app.request('/api/state', auth(a.token))).json() as { orders: { id: number }[] }
+    for (const o of packing.orders) expect((await app.request(`/api/orders/${o.id}/packed`, post(a.token))).status).toBe(200)
+    expect((await app.request('/api/session/finish', post(a.token, { sessionId: s.sessionId }))).status).toBe(200)
+    // Its writes haven't landed yet: still no reset.
+    const waiting = await app.request('/api/demo/reset', post(a.token))
+    expect(waiting.status).toBe(409)
+    expect((await waiting.json() as { error: string }).error).toBe('writes_pending')
+    await drain()
+    const finished = await (await app.request('/api/state', auth(a.token))).json() as { preview: { orders: number } }
+    expect(finished.preview.orders).toBe(0)
+    const juteA = () => sheetA.cell(TABS.stock, 'SKU', 'BAG-JUT', 'On hand')
+    expect(juteA()).toBe(1)
+    sheetB.tab(TABS.log).push(['B was here'])
+
+    // Without the glasses' token, nothing changes.
+    expect((await app.request('/api/demo/reset', { method: 'POST' })).status).toBe(401)
+    expect(juteA()).toBe(1)
+    // The glasses put shop A back, and only shop A.
+    const res = await app.request('/api/demo/reset', post(a.token))
+    expect(res.status).toBe(200)
+    const back = await res.json() as { phase: string; preview: { orders: number; units: number; picks: number } }
+    expect(back.phase).toBe('ready')
+    expect(back.preview).toMatchObject({ orders: 6, units: 17, picks: 8 })
+    expect(juteA()).toBe(4)
+    expect(sheetA.rows(TABS.log)).toHaveLength(0)
+    expect(sheetB.rows(TABS.log)).toEqual([['B was here']])
+    // And the next session starts from the sample again.
     expect((await app.request('/api/session/start', post(a.token))).status).toBe(200)
-    const busy = await app.request(`/demo/${code}/reset`, { method: 'POST' })
-    expect(busy.status).toBe(409)
-    expect(await busy.json()).toEqual({ error: 'busy', message: 'Finish the session on the glasses first.' })
   })
 
   it('caps Claude calls, falling back to the template note and the scroll count', async () => {

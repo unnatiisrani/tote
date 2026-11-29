@@ -133,6 +133,10 @@ export class Api {
   start(key: string): Promise<StateResponse> {
     return this.call('POST', '/api/session/start', { key, check: isState })
   }
+  /** Demo mode: puts this shop's sample data back, between sessions. */
+  resetSample(key: string): Promise<StateResponse> {
+    return this.call('POST', '/api/demo/reset', { key, check: isState })
+  }
   toggle(pickId: number, to: 'picked' | 'open', key: string): Promise<StateResponse> {
     return this.call('POST', `/api/picks/${pickId}/toggle`, { body: { to }, key, check: isState })
   }

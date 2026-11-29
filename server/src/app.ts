@@ -19,8 +19,11 @@ export interface AppDeps {
   /** Single-sheet mode (dev only). */
   sheetId: string
   serviceAccountEmail: string
-  /** Demo mode: pairing gives the glasses a new demo shop of their own, with no Sheet to link. */
-  demo?: { create(): Promise<{ shopId: number; title: string }> }
+  /**
+   * Demo mode: pairing gives the glasses a new demo shop of their own, with no Sheet to link,
+   * and reset puts a demo Sheet's sample data back (false when there's no such Sheet).
+   */
+  demo?: { create(): Promise<{ shopId: number; title: string }>; reset(sheetId: string): boolean }
 }
 
 const MAX_PCM_BYTES = 16000 * 2 * 6 + 3200 // 6 seconds, plus a little slack
@@ -187,6 +190,12 @@ export function createApp(deps: AppDeps) {
   // The action's key also goes to Tote, which saves a receipt with the change it makes.
   const keyOf = (c: Context<Env>) => c.req.header('idempotency-key') || undefined
   api.post('/session/start', async c => c.json(await tote.startSession(dev(c), keyOf(c))))
+  // Demo mode: the paired glasses put their shop's sample data back. The public pages only show it.
+  api.post('/demo/reset', async c => {
+    if (!deps.demo) return c.json({ error: 'not_found' }, 404)
+    const demo = deps.demo
+    return c.json(await tote.resetSample(dev(c), id => demo.reset(id)))
+  })
   api.post('/picks/:id/toggle', async c => {
     const body = await jsonBody(c)
     const to = body.to === 'picked' || body.to === 'open' ? body.to : undefined

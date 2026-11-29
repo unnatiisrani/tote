@@ -84,7 +84,8 @@ export interface StateResponse {
   version: number
   phase: Phase
   sessionId: number | null
-  shop: { name: string; sheetTitle: string }
+  /** demo: a demo server's sample shop, which its paired glasses can put back between sessions. */
+  shop: { name: string; sheetTitle: string; demo?: boolean }
   counts: { picks: number; picksDone: number; picksOpen: number; orders: number; ordersHandled: number }
   /** Only in the ready phase with no open session. */
   preview: ReadyPreview | null

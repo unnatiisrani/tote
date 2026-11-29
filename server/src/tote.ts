@@ -57,6 +57,9 @@ export class Tote {
   readonly drafts = new Set<Promise<void>>()
   private previewCache = new Map<number, { at: number; preview: ReadyPreview }>()
 
+  /** Demo mode: every shop holds sample data that its paired glasses can put back. */
+  demo = false
+
   constructor(
     private db: DB,
     private sheets: () => SheetsApi,
@@ -804,7 +807,7 @@ export class Tote {
   state(device: Device): StateResponse {
     const shop = this.shop(device.shopId)
     const base = {
-      shop: { name: shop.s.shopName, sheetTitle: shop.sheet_title },
+      shop: { name: shop.s.shopName, sheetTitle: shop.sheet_title, ...(this.demo ? { demo: true } : {}) },
       notice: this.outbox.notice(device.shopId),
       unsaved: this.outbox.unsaved(device.shopId),
     }
@@ -878,6 +881,21 @@ export class Tote {
   async readyState(device: Device): Promise<StateResponse> {
     if (!this.sessionFor(device)) await this.preview(device.shopId)
     return this.state(device)
+  }
+
+  /**
+   * Demo mode: puts the sample data back in the shop this device is paired with, for another
+   * run. Only that device can, and only between sessions with every write landed.
+   */
+  async resetSample(device: Device, reset: (sheetId: string) => boolean): Promise<StateResponse> {
+    if (!this.demo) throw new ToteError(404, 'not_found')
+    if (this.openSessionForShop(device.shopId)) throw new ToteError(409, 'busy', 'Finish the session first')
+    const pending = this.outbox.unsaved(device.shopId).waiting
+    if (pending > 0) throw new ToteError(409, 'writes_pending', `Sheet: ${pending} change${pending === 1 ? '' : 's'} waiting`)
+    if (!reset(this.shop(device.shopId).sheet_id)) throw new ToteError(404, 'not_found')
+    this.previewCache.delete(device.shopId)
+    log.info('demo.reset', { shop: device.shopId, device: device.id })
+    return this.readyState(device)
   }
 
   pickForVoice(device: Device, pickId: number): PickRow {
