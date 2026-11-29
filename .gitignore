@@ -7,4 +7,5 @@ dist/
 !.env.example
 *.db
 *.db-*
+!server/test/fixtures/*.db
 service-account*.json

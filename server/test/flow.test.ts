@@ -1,6 +1,8 @@
-import { mkdtempSync } from 'node:fs'
+import { copyFileSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import Database from 'better-sqlite3'
 import { beforeEach, describe, expect, it } from 'vitest'
 import type { Ai } from '../src/ai.js'
 import { openDb, type DB } from '../src/db.js'
@@ -1151,6 +1153,86 @@ describe('items an upgrade held for a check', () => {
     for (let i = 0; i < 10 && (await restarted.runOnce(1)) !== 'empty'; i++) { /* drain */ }
     expect(onHand(w, 'BAG-JUT')).toBe(4)
     expect(w.sheets.rows(TABS.log).map(r => r[2])).toEqual(['check', 'check'])
+  })
+})
+
+describe('a database the previous release (ef791d1) left with pick changes queued', () => {
+  // Written by ef791d1 itself (session 1, the sample shop): a Jute pick queued; a Jute pick
+  // landed and its undo queued; a Blue mug short of 2 landed and a recount to 0 queued.
+  function worldFrom(fixture: string, edit?: (db: Database.Database) => void): World {
+    const path = join(mkdtempSync(join(tmpdir(), 'tote-')), 'old.db')
+    copyFileSync(fileURLToPath(new URL(`./fixtures/${fixture}`, import.meta.url)), path)
+    if (edit) { const raw = new Database(path); edit(raw); raw.close() }
+    const db = openDb(path)
+    const sheets = FakeSheets.sample()
+    const clock = { t: Date.UTC(2026, 10, 29, 14, 0, 0) }
+    const outbox = new Outbox(db, () => sheets, () => clock.t)
+    outbox.wake = () => {}
+    const ai = new FakeAi()
+    const tote = new Tote(db, () => sheets, outbox, ai, () => clock.t, 0)
+    return { db, sheets, outbox, tote, ai, pairing: new Pairing(db, () => clock.t), device: { id: 1, shopId: 1 }, clock }
+  }
+  const rename = (w: World, from: string) => {
+    const g = w.sheets.tab(TABS.stock)
+    g[g.findIndex(r => r[0] === from)][0] = `${from}-OLD`
+  }
+  const set = (w: World, sku: string, onHand: number, picked: [string, number][]) => {
+    const g = w.sheets.tab(TABS.stock)
+    g[g.findIndex(r => r[0] === sku)][w.sheets.col(TABS.stock, 'On hand')] = onHand
+    for (const [orderNo, n] of picked) w.sheets.tab(TABS.orders).find(r => r[1] === orderNo && r[4] === sku)![w.sheets.col(TABS.orders, 'Picked')] = n
+  }
+
+  it('puts a refused pick back to open, as the Sheet has it', async () => {
+    const w = worldFrom('ef791d1-pick.db')
+    expect(pickBySku(w, 'BAG-JUT').status).toBe('picked')
+    rename(w, 'BAG-JUT')
+    expect(await w.outbox.runOnce(1)).toBe('failed')
+    expect(pickBySku(w, 'BAG-JUT').status).toBe('open')
+    expect(pickBySku(w, 'BAG-JUT').orders.map(o => o.got)).toEqual([0, 0])
+    expect(pickBySku(w, 'BAG-JUT').held).toBe(false)
+    expect(w.sheets.cell(TABS.stock, 'SKU', 'BAG-JUT-OLD', 'On hand')).toBe(4)
+  })
+
+  it('puts a refused undo back to picked, as the Sheet has it', async () => {
+    const w = worldFrom('ef791d1-undo.db')
+    set(w, 'BAG-JUT', 1, [['#1044', 2], ['#1046', 1]]) // the pick landed
+    expect(pickBySku(w, 'BAG-JUT').status).toBe('open')
+    rename(w, 'BAG-JUT')
+    expect(await w.outbox.runOnce(1)).toBe('failed')
+    expect(pickBySku(w, 'BAG-JUT').status).toBe('picked')
+    expect(pickBySku(w, 'BAG-JUT').orders.map(o => o.got)).toEqual([2, 1])
+    // Undoing it again reverses exactly what the landed pick did.
+    const g = w.sheets.tab(TABS.stock)
+    g[g.findIndex(r => r[0] === 'BAG-JUT-OLD')][0] = 'BAG-JUT'
+    w.tote.togglePick(w.device, pickBySku(w, 'BAG-JUT').id, 'open')
+    await drain(w)
+    expect(onHand(w, 'BAG-JUT')).toBe(4)
+    expect(w.sheets.orderCell('#1044', 'BAG-JUT', 'Picked')).toBe('')
+  })
+
+  it('puts a refused recount back to the short that landed, with its note', async () => {
+    const w = worldFrom('ef791d1-recount.db')
+    set(w, 'MUG-BLU', 0, [['#1041', 1], ['#1043', 1]]) // the short of 2 landed
+    expect(pickBySku(w, 'MUG-BLU')).toMatchObject({ status: 'short', found: 0 })
+    rename(w, 'MUG-BLU')
+    expect(await w.outbox.runOnce(1)).toBe('failed')
+    await Promise.all([...w.tote.drafts])
+    expect(pickBySku(w, 'MUG-BLU')).toMatchObject({ status: 'short', found: 2 })
+    expect(pickBySku(w, 'MUG-BLU').orders.map(o => o.got)).toEqual([1, 1])
+    expect(w.tote.state(w.device).notes.map(n => [n.orderNo, n.status])).toEqual([['#1043', 'ready']])
+  })
+
+  it('holds a pick whose queued change it can\'t read, and writes nothing for it', async () => {
+    const w = worldFrom('ef791d1-pick.db', raw => {
+      const job = JSON.parse((raw.prepare(`SELECT job FROM outbox WHERE id = 1`).get() as { job: string }).job)
+      job.orders = [{ orderNo: '#9999', sku: 'BAG-JUT', add: 3 }]
+      raw.prepare(`UPDATE outbox SET job = ? WHERE id = 1`).run(JSON.stringify(job))
+    })
+    expect(pickBySku(w, 'BAG-JUT')).toMatchObject({ status: 'picked', held: true })
+    expect(() => w.tote.togglePick(w.device, pickBySku(w, 'BAG-JUT').id, 'open')).toThrow('Held: check the Log first')
+    await drain(w)
+    expect(onHand(w, 'BAG-JUT')).toBe(4)
+    expect(w.sheets.rows(TABS.log).map(r => r[2])).toEqual(['check'])
   })
 })
 

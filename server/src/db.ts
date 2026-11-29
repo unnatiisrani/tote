@@ -1,5 +1,7 @@
 import Database from 'better-sqlite3'
 import { log } from './log.js'
+import { skuKey } from './sheet/read.js'
+import { norm } from './sheet/schema.js'
 
 export type DB = Database.Database
 
@@ -161,10 +163,106 @@ export function openDb(path: string): DB {
       WHERE status != 'open'`)
   }
   db.exec(`CREATE INDEX IF NOT EXISTS outbox_op ON outbox(op)`)
+  db.transaction(() => linkPendingPicks(db))()
   closeExtraSessions(db)
   // Only one picking or packing session per shop, enforced by SQLite itself.
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS one_open_session ON sessions(shop_id) WHERE phase IN ('picking','packing')`)
   return db
+}
+
+interface PickTargetRow { id: number; status: string; op: string | null; found: number | null; lines: Record<string, number> }
+interface QueuedPickJob {
+  op: string; kind: string; pick?: PickTargetRow
+  orders?: { orderNo: string; sku: string; add?: number }[]
+  stock?: { sku: string }[]
+  log?: { sku?: string; order?: string; change?: string }[]
+}
+
+/**
+ * Jobs queued by the version before job targets (ef791d1) don't say which pick they change or
+ * how they leave it, and the confirmed state of its picks was taken from what the lens showed,
+ * changes not yet written included. So a refusal couldn't put the pick back. For each pick with
+ * such a job still waiting: its confirmed state becomes what its last landed job left (open if
+ * none did), and each waiting job gets the state it leaves the pick in. A pick whose jobs can't
+ * be read that way is held for the seller to check (see Outbox.held). Jobs this version queues
+ * always carry their target, so later runs find nothing to do.
+ */
+export function linkPendingPicks(db: DB, now = Date.now()): number {
+  const waiting = db.prepare(
+    `SELECT DISTINCT session_id FROM outbox WHERE status = 'waiting' AND session_id IS NOT NULL
+     AND json_extract(job, '$.kind') IN ('pick','unpick','short') AND json_extract(job, '$.pick') IS NULL`,
+  ).all() as { session_id: number }[]
+  let linked = 0
+  for (const { session_id: sessionId } of waiting) {
+    const jobs = db.prepare(
+      `SELECT id, shop_id, status, job FROM outbox WHERE session_id = ? AND status IN ('done','waiting') AND json_extract(job, '$.kind') IN ('pick','unpick','short') ORDER BY id`,
+    ).all(sessionId) as { id: number; shop_id: number; status: string; job: string }[]
+    const picks = db.prepare(`SELECT id, sku FROM picks WHERE session_id = ?`).all(sessionId) as { id: number; sku: string }[]
+    const pickOf = new Map(picks.map(p => [skuKey(p.sku), p.id]))
+    const bySku = new Map<string, typeof jobs>()
+    for (const j of jobs) {
+      const job = JSON.parse(j.job) as QueuedPickJob
+      const sku = job.log?.[0]?.sku || job.orders?.[0]?.sku || job.stock?.[0]?.sku || ''
+      const k = skuKey(sku)
+      bySku.set(k, [...(bySku.get(k) ?? []), j])
+    }
+    for (const [k, list] of bySku) {
+      if (!list.some(j => j.status === 'waiting' && !(JSON.parse(j.job) as QueuedPickJob).pick)) continue
+      const pickId = pickOf.get(k)
+      const shopId = list[0].shop_id
+      const hold = (jobId: number) => db.prepare(`INSERT OR IGNORE INTO holds (shop_id, session_id, kind, value, job_id, created_at) VALUES (?, ?, 'sku', ?, ?, ?)`)
+        .run(shopId, sessionId, k, jobId, now)
+      if (pickId === undefined) { hold(list[0].id); continue }
+      const lines = db.prepare(
+        `SELECT l.id, o.order_no FROM lines l JOIN orders o ON o.id = l.order_id WHERE l.pick_id = ? ORDER BY o.position, l.position`,
+      ).all(pickId) as { id: number; order_no: string }[]
+      let confirmed: PickTargetRow | null = null
+      let unsure = false
+      for (const j of list) {
+        const job = JSON.parse(j.job) as QueuedPickJob
+        const target = job.pick ?? targetOf(job, pickId, lines)
+        if (!target) { unsure = true; hold(j.id); break }
+        if (j.status === 'done') { confirmed = target; continue }
+        if (!job.pick) {
+          db.prepare(`UPDATE outbox SET job = ? WHERE id = ?`).run(JSON.stringify({ ...job, pick: target }), j.id)
+          linked++
+        }
+      }
+      if (!unsure) db.prepare(`UPDATE picks SET confirmed = ? WHERE id = ?`).run(confirmed ? JSON.stringify(confirmed) : null, pickId)
+      log.warn('picks.linked', { session: sessionId, pick: pickId, held: unsure, confirmed: confirmed?.status ?? 'open' })
+    }
+  }
+  return linked
+}
+
+/**
+ * The state a job of the version before job targets leaves its pick in, from what it says:
+ * a pick gives each line what it adds, an undo leaves it open, and a short gives each line what
+ * its Log row says it got. Null when the job doesn't match the pick's lines.
+ */
+function targetOf(job: QueuedPickJob, pickId: number, lines: { id: number; order_no: string }[]): PickTargetRow | null {
+  const zero = Object.fromEntries(lines.map(l => [String(l.id), 0]))
+  if (job.kind === 'unpick') return { id: pickId, status: 'open', op: null, found: null, lines: zero }
+  let got: { orderNo: string; n: number }[]
+  if (job.kind === 'pick') {
+    got = (job.orders ?? []).map(o => ({ orderNo: o.orderNo, n: Number(o.add) }))
+  } else {
+    // "#1041 1/1, #1043 1/2": each line's units, in the pick's line order.
+    got = String(job.log?.[0]?.order ?? '').split(', ').filter(Boolean).map(part => {
+      const m = /^(.*) (\d+)\/\d+$/.exec(part)
+      return m ? { orderNo: m[1], n: Number(m[2]) } : { orderNo: '', n: NaN }
+    })
+  }
+  if (got.length !== lines.length) return null
+  const out: Record<string, number> = {}
+  for (let i = 0; i < lines.length; i++) {
+    if (norm(got[i].orderNo) !== norm(lines[i].order_no) || !Number.isInteger(got[i].n) || got[i].n < 0) return null
+    out[String(lines[i].id)] = got[i].n
+  }
+  if (job.kind === 'pick') return { id: pickId, status: 'picked', op: job.op, found: null, lines: out }
+  const found = /^found (\d+) of/.exec(String(job.log?.[0]?.change ?? ''))
+  if (!found) return null
+  return { id: pickId, status: 'short', op: null, found: Number(found[1]), lines: out }
 }
 
 /**
