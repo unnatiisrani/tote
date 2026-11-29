@@ -180,10 +180,13 @@ cd server && npx tsx ../scripts/reset-demo-sheet.ts "<Sheet link>" --yes
 ### Tests
 
 ```sh
-cd server && npm test
+(cd server && npm test)
+(cd glasses && npm test)
 ```
 
 The tests run the server logic against an in-memory Sheet: shelf sorting, header aliases, open rows, allocation, the smart default, stock deltas applied at write time, stock held at 0, retries that never drop a job, a lost reply after a landed write and a timed-out write that arrives late (no double write), exact undo after a clamp, a restock or a sort, undo stopping on a hand-edited row or on duplicate lines it can't tell apart, a lost reply to an undo or a pack (recovered from the fence, not failed), the Finish Reorder list taken from the write's result, closed and duplicate order rows, missing keys, a mid-session sort of Orders, Log columns in the seller's order, the spoken-count rules, the note fallback and late drafts, send links, RAW writes, pairing codes and secrets, action keys (a repeated key returns its first answer, a new key with the same count acts again, a late Start packing or Finish can't touch a later session, and a Start or tap that changed nothing still answers a repeat the same way), a refused undo leaving the pick as the Sheet has it and dropping taps queued behind it, Picked never past Qty, duplicate rows told apart by a column past Z and refused when they differ only in case, setup repair, upgrading a database from each earlier build (only proven-unsent work runs, and work that depends on a held job is held too), demo mode, and the one-session-per-Sheet rule.
+
+The glasses tests run the app against a scripted server, with no bridge or simulator: a late Pack answer from an older session's cache while a newer session is open, writes still waiting when Finish answers, and the demo shop's reset.
 
 ## Gestures
 
