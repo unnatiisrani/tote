@@ -37,6 +37,12 @@ const app = createApp({
 if (memory) {
   // Lets you look at the in-memory Sheet while testing: GET /dev/sheet
   app.get('/dev/sheet', c => c.json(Object.fromEntries(memory.tabs)))
+  // Simulates Google being unreachable: POST /dev/outage?seconds=30
+  app.post('/dev/outage', c => {
+    const seconds = Number(c.req.query('seconds') ?? 30)
+    memory.outageUntil = Date.now() + seconds * 1000
+    return c.json({ outageUntil: memory.outageUntil })
+  })
 }
 
 purgeOld(db)

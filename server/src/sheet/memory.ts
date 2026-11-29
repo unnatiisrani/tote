@@ -27,8 +27,11 @@ export class MemorySheets implements SheetsApi {
   calls: { op: string; args: unknown }[] = []
   /** Throw this on the next N calls. */
   failNext: { error: Error; times: number } | null = null
+  /** Every call fails like a network error until this time (ms). */
+  outageUntil = 0
 
   private maybeFail(op: string) {
+    if (Date.now() < this.outageUntil) throw new SheetError('network unreachable (simulated outage)', null, true)
     if (this.failNext && this.failNext.times > 0) {
       this.failNext.times--
       throw this.failNext.error

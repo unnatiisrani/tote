@@ -228,9 +228,12 @@ export function errorFrame(message: string): Frame {
 /** Header override for failures, most urgent first. */
 export function noticeHeader(offline: boolean, state: StateResponse | null): string | null {
   if (offline) return 'No connection. Retrying'
-  if (state?.notice) return fit(state.notice)
+  // A notice the seller must act on beats the waiting count; a plain retry doesn't.
+  const retrying = state?.notice === 'Sheet not reachable. Retrying'
+  if (state?.notice && !retrying) return fit(state.notice)
   if (state && state.unsaved.waiting > 0 && state.unsaved.oldestAgeSec > 20) {
     return `Sheet: ${plural(state.unsaved.waiting, 'change')} waiting`
   }
+  if (state?.notice) return fit(state.notice)
   return null
 }
