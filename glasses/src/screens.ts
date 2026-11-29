@@ -10,6 +10,8 @@ export interface Frame {
 
 // Marks probed in the simulator: ○ ● → · ! ? all render.
 export const MARK = { open: '○', picked: '●', short: '!', unknown: '?' } as const
+/** For an item an upgrade held for a check; the server sends the same words when it refuses a tap. */
+export const HELD = 'Held: check the Log first'
 const DOT = ' · '
 /** The orders line drops orders into "+N more" past this width, to stay easy to read. */
 const ORDERS_W = 430
@@ -87,6 +89,7 @@ function shelfOf(pick: PickView): string {
 
 /** A pick's row. A long item name is cut before the count is. */
 export function pickRowText(pick: PickView, prefix = ''): string {
+  if (pick.held) return fitKeep(`${prefix}${MARK.unknown} ${shelfOf(pick)}  `, pick.item, ' held')
   if (pick.status === 'short') return fitKeep(`${prefix}${MARK.short} ${shelfOf(pick)}  `, pick.item, ` ${pick.found ?? 0} of ${pick.need}`)
   if (!pick.known) {
     const mark = pick.status === 'picked' ? MARK.picked : MARK.unknown
@@ -99,6 +102,7 @@ export function pickRowText(pick: PickView, prefix = ''): string {
 /** The line under the current pick: which orders it's for. */
 export function ordersLine(pick: PickView): string {
   const indent = '     '
+  if (pick.held) return `${indent}${HELD}`
   const part = (o: PickView['orders'][number]) =>
     pick.status === 'short' && o.got < o.qty ? `${o.orderNo} ${o.got} of ${o.qty}` : `${o.orderNo} ${qty(o.qty)}`
   const sheet = pick.known && pick.sheetOnHand !== null && pick.sheetOnHand < pick.need && pick.status === 'open'
@@ -114,9 +118,11 @@ export function ordersLine(pick: PickView): string {
 
 export function pickingFrame(state: StateResponse, cursor: number, flash: string | null): Frame {
   const rows = rowsOf(state.picks)
-  const done = state.picks.filter(p => p.status !== 'open').length
-  const open = state.picks.length - done
-  const header = `PICKING${DOT}${done} of ${state.picks.length} done`
+  // A held pick waits for the next session: neither done nor open.
+  const held = state.picks.filter(p => p.held).length
+  const done = state.picks.filter(p => p.status !== 'open' && !p.held).length
+  const open = state.picks.length - done - held
+  const header = `PICKING${DOT}${done} of ${state.picks.length} done${held ? `${DOT}${held} held` : ''}`
   const lines: string[] = []
   const room = BODY_LINES - 1
   for (let i = cursor; i < rows.length && lines.length < room; i++) {
@@ -194,7 +200,8 @@ export function packPages(o: OrderView): number {
 
 export function packingFrame(state: StateResponse, cursor: number, page: number, flash: string | null): Frame {
   const orders = state.orders
-  const handled = orders.filter(o => o.status !== 'open').length
+  // A held order waits for the next session, so it doesn't stop Finish.
+  const handled = orders.filter(o => o.status !== 'open' || o.held).length
   if (cursor >= orders.length) {
     const left = orders.length - handled
     return {
@@ -216,6 +223,7 @@ export function packingFrame(state: StateResponse, cursor: number, page: number,
   if (p < pages - 1) hint = `Tap for more${at}`
   else if (o.status === 'packed') hint = `Packed${DOT}Scroll orders${at}`
   else if (o.status === 'short') hint = `Marked short${DOT}Scroll orders${at}`
+  else if (o.held) hint = HELD
   else if (picked === 0) hint = `Scroll orders${at}`
   else hint = pages > 1 ? `Tap when packed${at}` : `Tap when packed${DOT}Scroll orders`
   return { header, body: withHint(lines, flash ?? hint) }

@@ -7,8 +7,8 @@ import { log } from './log.js'
 import { enqueue, newOp, nowText, type Job, type JobResult, type LogEntry, type OrderOp, type Outbox, type PickTarget } from './outbox.js'
 import { randomUUID } from 'node:crypto'
 import { toSheetError, type SheetsApi } from './sheet/api.js'
-import { HeaderError, readOrders, readSettings, readStock, type Settings } from './sheet/read.js'
-import { quoteTab, TABS } from './sheet/schema.js'
+import { HeaderError, readOrders, readSettings, readStock, skuKey, type Settings } from './sheet/read.js'
+import { norm, quoteTab, TABS } from './sheet/schema.js'
 import { prepareSheet } from './sheet/setup.js'
 
 export class ToteError extends Error {
@@ -34,6 +34,8 @@ const FINISHED_KEEP_MS = 10 * 60 * 1000
 const SETTLE_WAIT_MS = 3000
 /** On the lens when packing, a note or Finish has to wait for a pick change to land. */
 const PICKS_PENDING = 'Saving picks. Tap again in a moment'
+/** On the lens for an item an upgrade held for a check: it waits for the next session. */
+const HELD = 'Held: check the Log first'
 
 /** The Reorder list for the lens, from what the Finish write found: lowest On hand first. */
 function reorderNames(result: JobResult): string[] {
@@ -122,6 +124,16 @@ export class Tote {
     // committed is discarded, since only the note's current attempt may fill it.
     queueMicrotask(() => { for (const d of drafts) this.dispatchDraft(row.session_id, d.orderId, d.attempt) })
     log.warn('pick.restored', { shop: shopId, pick: target.id, job: jobId, status: c.status, redrafted: drafts.length })
+  }
+
+  /**
+   * Queues a Sheet write. One that depends on an item held for a check (see Outbox.held) is
+   * refused, and the transaction it's in rolls back: the seller checks the Log, and the item
+   * waits for the next session, which reads the Sheet as it is.
+   */
+  private queue(shopId: number, job: Omit<Job, 'op'> & { op?: string }) {
+    if (this.outbox.blocked(shopId, job)) throw new ToteError(409, 'held', HELD)
+    return enqueue(this.db, shopId, job, this.now())
   }
 
   /**
@@ -444,7 +456,7 @@ export class Tote {
       }
       this.db.prepare(`UPDATE picks SET status = ?, last_op = ? WHERE id = ?`).run(target, picking ? op : null, pick.id)
       this.bump(session.id)
-      enqueue(this.db, device.shopId, job, this.now())
+      this.queue(device.shopId, job)
       this.saveReceipt(device, key, session.id)
     })()
     this.outbox.wake(device.shopId)
@@ -499,7 +511,7 @@ export class Tote {
         }
       }
       this.bump(session.id)
-      enqueue(this.db, device.shopId, job, this.now())
+      this.queue(device.shopId, job)
       const drafting = touchedOrders.filter(id => this.orderIsShort(id))
         .map(id => (this.db.prepare(`SELECT order_no FROM orders WHERE id = ?`).get(id) as { order_no: string }).order_no)
       const out: ShortResult = {
@@ -599,7 +611,10 @@ export class Tote {
     const session = this.ownSession(device, sessionId)
     // Already packing, or finished since: a repeat, so it changes nothing.
     if (session.phase !== 'picking') return this.state(device)
-    const open = (this.db.prepare(`SELECT COUNT(*) n FROM picks WHERE session_id = ? AND status = 'open'`).get(session.id) as { n: number }).n
+    // A pick held for a check waits for the next session, so it doesn't count as open.
+    const held = this.outbox.held(device.shopId, session.id)
+    const open = (this.db.prepare(`SELECT sku FROM picks WHERE session_id = ? AND status = 'open'`).all(session.id) as { sku: string }[])
+      .filter(p => !held.skus.has(skuKey(p.sku))).length
     if (open > 0) throw new ToteError(409, 'open_picks', `Start packing · ${open} open`)
     this.db.transaction(() => {
       this.db.prepare(`UPDATE sessions SET phase = 'packing', version = version + 1 WHERE id = ?`).run(session.id)
@@ -641,7 +656,7 @@ export class Tote {
       // An order left with nothing picked still gets a note, if it doesn't have one.
       if (status === 'short' && !this.db.prepare(`SELECT 1 FROM notes WHERE order_id = ?`).get(orderId)) draft = this.markDrafting(orderId)
       this.bump(session.id)
-      enqueue(this.db, device.shopId, job, this.now())
+      this.queue(device.shopId, job)
       this.saveReceipt(device, key, session.id)
     })()
     this.outbox.wake(device.shopId)
@@ -671,13 +686,13 @@ export class Tote {
       this.bump(session.id)
       const time = nowText(new Date(this.now()))
       const label = decision === 'approved' ? 'Approved' : 'Skipped'
-      enqueue(this.db, device.shopId, {
+      this.queue(device.shopId, {
         sessionId: session.id,
         kind: decision === 'approved' ? 'note.approve' : 'note.skip',
         time,
         messages: [{ Time: time, Order: note.order_no, Customer: note.customer, Contact: note.contact, Message: full, 'Send link': link, Status: label }],
         log: [{ event: `note ${label.toLowerCase()}`, sku: '', order: note.order_no, change: '', detail: 'Messages row added' }],
-      }, this.now())
+      })
       this.saveReceipt(device, key, session.id)
     })()
     this.outbox.wake(device.shopId)
@@ -689,9 +704,12 @@ export class Tote {
     const orders = this.orders(sessionId)
     const picks = this.picks(sessionId)
     const lines = this.lines(sessionId)
-    const session = this.db.prepare(`SELECT units FROM sessions WHERE id = ?`).get(sessionId) as { units: number }
+    const session = this.db.prepare(`SELECT units, shop_id FROM sessions WHERE id = ?`).get(sessionId) as { units: number; shop_id: number }
+    // A pick held for a check may or may not be in the Sheet: it isn't counted.
+    const held = this.outbox.held(session.shop_id, sessionId)
+    const isHeld = (sku: string) => held.skus.has(skuKey(sku))
     const reorder = picks
-      .filter(p => p.known && p.status !== 'open' && p.reorder_at !== null)
+      .filter(p => p.known && p.status !== 'open' && p.reorder_at !== null && !isHeld(p.sku))
       .map(p => ({ item: p.item, left: p.status === 'short' ? 0 : Math.max(0, (p.sheet_on_hand ?? 0) - p.need), at: p.reorder_at as number }))
       .filter(p => p.left <= p.at)
       .sort((a, b) => a.left - b.left)
@@ -699,7 +717,7 @@ export class Tote {
     return {
       packed: orders.filter(o => o.status === 'packed').length,
       short: orders.filter(o => o.status === 'short').length,
-      unitsPicked: lines.reduce((n, l) => n + l.picked_now, 0),
+      unitsPicked: lines.reduce((n, l) => n + (isHeld(l.sku) ? 0 : l.picked_now), 0),
       unitsNeeded: session.units,
       notesReady: (this.db.prepare(`SELECT COUNT(*) n FROM notes n JOIN orders o ON o.id = n.order_id WHERE o.session_id = ? AND n.status = 'approved'`).get(sessionId) as { n: number }).n,
       reorder,
@@ -806,9 +824,12 @@ export class Tote {
     const notes = this.notes(session.id)
     const orderNo = new Map(orders.map(o => [o.id, o.order_no]))
     const pickStatus = new Map(picks.map(p => [p.id, p.status]))
+    // Items an upgrade held for a check: changes to them wait for the next session.
+    const held = this.outbox.held(device.shopId, session.id)
+    const pickHeld = (p: PickRow) => held.skus.has(skuKey(p.sku))
 
     const pickViews: PickView[] = picks.map(p => ({
-      id: p.id, sku: p.sku, item: p.item, shelf: p.shelf, need: p.need, found: p.found, status: p.status,
+      id: p.id, sku: p.sku, item: p.item, shelf: p.shelf, need: p.need, found: p.found, status: p.status, held: pickHeld(p),
       sheetOnHand: p.sheet_on_hand, known: !!p.known, shortDefault: smartDefault(p.need, p.sheet_on_hand),
       orders: lines.filter(l => l.pick_id === p.id)
         .sort((a, b) => (orders.findIndex(o => o.id === a.order_id) - orders.findIndex(o => o.id === b.order_id)) || a.position - b.position)
@@ -819,6 +840,7 @@ export class Tote {
       const ls = lines.filter(l => l.order_id === o.id)
       return {
         id: o.id, orderNo: o.order_no, first: o.customer_first, status: o.status,
+        held: o.status === 'open' && (held.orders.has(norm(o.order_no)) || ls.some(l => held.skus.has(skuKey(l.sku)))),
         isShort: ls.some(l => l.pick_id !== null && pickStatus.get(l.pick_id) === 'short' && l.picked_now < l.qty - l.picked_before),
         lines: ls.map(l => {
           const picked = l.picked_before + l.picked_now
@@ -833,14 +855,15 @@ export class Tote {
       message: n.status === 'drafting' ? '' : fillCustomer(n.message, firstByOrder.get(n.order_id) ?? ''),
       status: n.status, source: n.source,
     }))
-    const done = picks.filter(p => p.status !== 'open').length
+    const done = picks.filter(p => p.status !== 'open' && !pickHeld(p)).length
+    const open = picks.filter(p => p.status === 'open' && !pickHeld(p)).length
     return {
       ...base,
       version: session.version,
       phase: session.phase,
       sessionId: session.id,
       counts: {
-        picks: picks.length, picksDone: done, picksOpen: picks.length - done,
+        picks: picks.length, picksDone: done, picksOpen: open,
         orders: orders.length, ordersHandled: orders.filter(o => o.status !== 'open').length,
       },
       preview: null,

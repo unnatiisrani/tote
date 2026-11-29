@@ -1049,6 +1049,111 @@ describe('upgrading from an older database', () => {
   })
 })
 
+describe('items an upgrade held for a check', () => {
+  let w: World
+  beforeEach(() => { w = world() })
+  const setOnHand = (sku: string, n: number) => {
+    const g = w.sheets.tab(TABS.stock)
+    g[g.findIndex(r => r[0] === sku)][w.sheets.col(TABS.stock, 'On hand')] = n
+  }
+  const setPicked = (orderNo: string, sku: string, n: number) => {
+    w.sheets.tab(TABS.orders).find(r => r[1] === orderNo && r[4] === sku)![w.sheets.col(TABS.orders, 'Picked')] = n
+  }
+  const juteLog = { event: 'pick', sku: 'BAG-JUT', order: '#1044 x2, #1046 x1', change: '-3', detail: '', stockSku: 'BAG-JUT' }
+  const queueV2 = (job: { op: string; sessionId: number }) =>
+    w.db.prepare(`INSERT INTO outbox (shop_id, session_id, op, job, status, tries, next_try_at, created_at) VALUES (1, ?, ?, ?, 'waiting', 0, 0, 0)`)
+      .run(job.sessionId, job.op, JSON.stringify(job))
+  const jutePickV2 = (sessionId: number) => ({
+    v: 2, op: 'aaaaaaaaaaaa', sessionId, kind: 'pick', time: '2026-11-29 18:00:00',
+    stock: [{ sku: 'BAG-JUT', delta: -3 }],
+    orders: [{ orderNo: '#1044', sku: 'BAG-JUT', add: 2 }, { orderNo: '#1046', sku: 'BAG-JUT', add: 1 }],
+    log: [juteLog],
+  })
+  /** The version with receipts but no fences marked Jute picked on the lens and queued its write; it never sent it. */
+  const oldJutePick = async () => {
+    await w.tote.startSession(w.device)
+    const jute = pickBySku(w, 'BAG-JUT')
+    w.db.prepare(`UPDATE picks SET status = 'picked', last_op = NULL WHERE id = ?`).run(jute.id)
+    w.db.prepare(`UPDATE lines SET picked_now = qty - picked_before WHERE pick_id = ?`).run(jute.id)
+    queueV2(jutePickV2(sessionOf(w)))
+    w.outbox.adoptLegacyJobs()
+    await drain(w)
+    return jute.id
+  }
+
+  it('refuses an undo or recount of a pick held for a check, so untouched stock stays as it was', async () => {
+    const jute = await oldJutePick()
+    expect(onHand(w, 'BAG-JUT')).toBe(4)
+    expect(w.sheets.rows(TABS.log).map(r => r[2])).toEqual(['check'])
+    expect(() => w.tote.togglePick(w.device, jute, 'open')).toThrow('Held: check the Log first')
+    expect(() => w.tote.shortPick(w.device, jute, 1)).toThrow('Held: check the Log first')
+    await drain(w)
+    expect(onHand(w, 'BAG-JUT')).toBe(4)
+    expect(pickBySku(w, 'BAG-JUT')).toMatchObject({ status: 'picked', held: true })
+    // The older request was still on its way, and lands now: Tote changes nothing back.
+    setOnHand('BAG-JUT', 1)
+    setPicked('#1044', 'BAG-JUT', 2)
+    setPicked('#1046', 'BAG-JUT', 1)
+    expect(() => w.tote.togglePick(w.device, jute, 'open')).toThrow('Held: check the Log first')
+    await drain(w)
+    expect(onHand(w, 'BAG-JUT')).toBe(1)
+    expect(w.sheets.orderCell('#1044', 'BAG-JUT', 'Picked')).toBe(2)
+  })
+
+  it('lets the other items carry on, and leaves the held orders for the next session', async () => {
+    await oldJutePick()
+    // Candles are in #1046 with the bag, but picking them doesn't depend on the bag.
+    for (const p of w.tote.state(w.device).picks) if (p.sku !== 'BAG-JUT') w.tote.togglePick(w.device, p.id, 'picked')
+    await drain(w)
+    expect(onHand(w, 'CDL-SND')).toBe(5)
+    const s = w.tote.startPacking(w.device, sessionOf(w))
+    expect(s.orders.filter(o => o.held).map(o => o.orderNo)).toEqual(['#1044', '#1046'])
+    expect(() => w.tote.orderPacked(w.device, s.orders.find(o => o.orderNo === '#1046')!.id)).toThrow('Held: check the Log first')
+    for (const o of s.orders) if (!o.held) w.tote.orderPacked(w.device, o.id)
+    await drain(w)
+    const fin = await w.tote.finish(w.device, sessionOf(w))
+    expect(fin.summary).toMatchObject({ packed: 4, short: 0, unitsPicked: 14 })
+    await drain(w)
+    expect(w.sheets.orderCell('#1046', 'CDL-SND', 'Picked')).toBe(1)
+    expect(w.sheets.orderCell('#1046', 'CDL-SND', 'Status')).toBe('')
+    expect(w.sheets.orderCell('#1044', 'BAG-JUT', 'Status')).toBe('')
+    expect(onHand(w, 'BAG-JUT')).toBe(4)
+    // The next session reads the Sheet as it is, with nothing held.
+    await w.tote.startSession(w.device)
+    const next = w.tote.state(w.device)
+    expect(next.picks.map(p => [p.sku, p.need, p.held])).toEqual([['BAG-JUT', 3, false]])
+    expect(next.orders.map(o => o.orderNo)).toEqual(['#1044', '#1046'])
+  })
+
+  it('holds an older undo left unconverted by a restart part way through the upgrade', async () => {
+    // The version before receipts queued a Jute pick and its undo, and sent neither.
+    const old = (job: object) => w.db.prepare(`INSERT INTO outbox (shop_id, session_id, job, status, tries, next_try_at, created_at) VALUES (1, 1, ?, 'waiting', 0, 0, 0)`).run(JSON.stringify(job))
+    old({ sessionId: 1, kind: 'pick', stock: [{ sku: 'BAG-JUT', delta: -3 }], orders: [{ orderNo: '#1044', sku: 'BAG-JUT', picked: 2 }, { orderNo: '#1046', sku: 'BAG-JUT', picked: 1 }], log: [{ time: '2026-11-29 18:00:00', ...juteLog }] })
+    w.outbox.adoptLegacyJobs() // the pick is held for a check, then the server stops...
+    old({ sessionId: 1, kind: 'unpick', stock: [{ sku: 'BAG-JUT', delta: 3 }], orders: [{ orderNo: '#1044', sku: 'BAG-JUT', picked: '' }, { orderNo: '#1046', sku: 'BAG-JUT', picked: '' }], log: [{ time: '2026-11-29 18:00:02', ...juteLog, event: 'unpick', change: '+3' }] })
+    w.outbox.adoptLegacyJobs() // ...with the undo behind it not yet converted
+    await drain(w)
+    expect(onHand(w, 'BAG-JUT')).toBe(4)
+    expect(w.sheets.rows(TABS.log).map(r => r[2])).toEqual(['check', 'check'])
+  })
+
+  it('holds a queued undo after a restart between holding a pick and the changes behind it', async () => {
+    queueV2(jutePickV2(1))
+    queueV2({ v: 2, op: 'ffffffffffff', sessionId: 1, kind: 'unpick', time: '2026-11-29 18:00:02', stock: [{ sku: 'BAG-JUT', delta: 3 }], orders: [{ orderNo: '#1044', sku: 'BAG-JUT', add: -2 }, { orderNo: '#1046', sku: 'BAG-JUT', add: -1 }], log: [{ ...juteLog, event: 'unpick', change: '+3' }] } as never)
+    w.outbox.adoptLegacyJobs()
+    // The server stops right after holding the pick, before it holds the undo behind it.
+    const ob = w.outbox as unknown as { holdDependents: () => void }
+    ob.holdDependents = () => { throw new Error('stopped') }
+    await w.outbox.runOnce(1).catch(() => null)
+    const restarted = new Outbox(w.db, () => w.sheets, () => w.clock.t)
+    restarted.wake = () => {}
+    restarted.adoptLegacyJobs()
+    for (let i = 0; i < 10 && (await restarted.runOnce(1)) !== 'empty'; i++) { /* drain */ }
+    expect(onHand(w, 'BAG-JUT')).toBe(4)
+    expect(w.sheets.rows(TABS.log).map(r => r[2])).toEqual(['check', 'check'])
+  })
+})
+
 describe('notes after a restart', () => {
   it('never leaves a note for the old count when the server stops right after a recount', async () => {
     const w = world()

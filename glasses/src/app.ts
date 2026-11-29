@@ -444,8 +444,9 @@ export class App {
   /** The next open pick after `from`, wrapping round; the action row when none is open. */
   private nextOpen(from: number): number {
     const picks = this.view()?.picks ?? []
-    for (let i = from + 1; i < picks.length; i++) if (picks[i].status === 'open') return i
-    for (let i = 0; i <= Math.min(from, picks.length - 1); i++) if (picks[i].status === 'open') return i
+    const open = (p: PickView) => p.status === 'open' && !p.held
+    for (let i = from + 1; i < picks.length; i++) if (open(picks[i])) return i
+    for (let i = 0; i <= Math.min(from, picks.length - 1); i++) if (open(picks[i])) return i
     return picks.length
   }
 
@@ -456,6 +457,7 @@ export class App {
     else if (g === 'tap') return this.tapPick(rows[this.pickCursor])
     else if (g === 'hold') {
       const row = rows[this.pickCursor]
+      if (row?.kind === 'pick' && row.pick.held) return this.showFlash(S.HELD)
       if (row?.kind === 'pick') this.openShort(row.pick)
       return
     }
@@ -474,6 +476,7 @@ export class App {
       return this.startPacking()
     }
     const pick = row.pick
+    if (pick.held) return this.showFlash(S.HELD)
     if (pick.status === 'short') return this.showFlash('Hold to change the count')
     const to = pick.status === 'open' ? 'picked' : 'open'
     this.pendingPicks.set(pick.id, to)
@@ -673,8 +676,9 @@ export class App {
   /** The next order not yet handled after `from`, wrapping; the finish row when all are handled. */
   private nextUnhandled(from: number): number {
     const orders = this.view()?.orders ?? []
-    for (let i = from + 1; i < orders.length; i++) if (orders[i].status === 'open') return i
-    for (let i = 0; i <= Math.min(from, orders.length - 1); i++) if (orders[i].status === 'open') return i
+    const open = (o: OrderView) => o.status === 'open' && !o.held
+    for (let i = from + 1; i < orders.length; i++) if (open(orders[i])) return i
+    for (let i = 0; i <= Math.min(from, orders.length - 1); i++) if (open(orders[i])) return i
     return orders.length
   }
 
@@ -731,6 +735,7 @@ export class App {
       }
       return this.showFlash(o.status === 'packed' ? 'Already packed' : 'Already marked short')
     }
+    if (o.held) return this.showFlash(S.HELD)
     const picked = o.lines.reduce((n, l) => n + l.picked, 0)
     const status: OrderView['status'] = o.isShort || picked === 0 ? 'short' : 'packed'
     this.pendingOrders.set(o.id, status)

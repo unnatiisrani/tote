@@ -542,6 +542,13 @@ export class Outbox {
     // Every job queued by this version has a fence. One without came from a previous version:
     // the first waiting job of its shop, whose write may have landed with the reply lost, so
     // look for its receipt in the Log first (adoptLegacyJobs gave the others fences).
+    // A job never sent whose write depends on an item held for a check is held as well. This
+    // also covers a queue an older version or a restart left with dependents not yet held.
+    if (row.fence !== null && row.attempts === 0 && job.kind !== 'check' && job.kind !== 'carry' && dependsOn(this.held(row.shop_id, job.sessionId ?? row.session_id), job)) {
+      const what = describeJob(job)
+      job = this.db.transaction(() => this.holdForCheck(row, job, dependentText(what)))()
+      row = { ...row, ...(this.db.prepare(`SELECT fence, attempts, plans FROM outbox WHERE id = ?`).get(row.id) as Pick<QueueRow, 'fence' | 'attempts' | 'plans'>) }
+    }
     const triedUnfenced = row.fence === null
     const needStock = !!(job.stock?.length || job.reorder?.length)
     const needOrders = !!job.orders?.length
@@ -562,8 +569,13 @@ export class Outbox {
       // and it can still land (and with no Op column it would leave no receipt at all). Hold
       // it for the seller to check instead of risking it twice, and with it every queued
       // change that depends on how it turned out.
-      job = this.holdForCheck(row, job)
-      this.holdDependents(row.shop_id, row.id, JSON.parse(row.job) as Job)
+      // The job and everything that depends on it are held in one transaction: a restart
+      // between the two would let a dependent run on a guess.
+      job = this.db.transaction(() => {
+        const check = this.holdForCheck(row, job)
+        this.holdDependents(row.shop_id, row.id, JSON.parse(row.job) as Job)
+        return check
+      })()
       row = { ...row, ...(this.db.prepare(`SELECT fence, attempts, plans FROM outbox WHERE id = ?`).get(row.id) as Pick<QueueRow, 'fence' | 'attempts' | 'plans'>) }
     }
     const view: SheetView = {
@@ -614,6 +626,32 @@ export class Outbox {
     return { ...(plans[value.slice(job.op.length + 1)] ?? { stock: {}, picked: {}, reorder: [] }), recovered: true }
   }
 
+  /** Saves what a held job touched as held for its session (see held()). */
+  private addHolds(shopId: number, sessionId: number | null, t: Touches, jobId: number | null) {
+    const ins = this.db.prepare(`INSERT OR IGNORE INTO holds (shop_id, session_id, kind, value, job_id, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
+    for (const k of t.skus) ins.run(shopId, sessionId ?? 0, 'sku', k, jobId, this.now())
+    for (const o of t.orders) ins.run(shopId, sessionId ?? 0, 'order', o, jobId, this.now())
+  }
+
+  /**
+   * The SKUs and orders held in a session: what jobs held for a check touched. They stay held
+   * for the rest of that session; the seller checks the Log, and a new session reads the Sheet
+   * as it is. A hold saved without a session covers the sessions started before it.
+   */
+  held(shopId: number, sessionId: number | null): Touches {
+    const rows = this.db.prepare(
+      `SELECT kind, value FROM holds WHERE shop_id = ? AND (session_id = ? OR (session_id = 0 AND created_at >= COALESCE((SELECT started_at FROM sessions WHERE id = ?), 0)))`,
+    ).all(shopId, sessionId ?? 0, sessionId ?? 0) as { kind: string; value: string }[]
+    const t: Touches = { skus: new Set(), orders: new Set() }
+    for (const r of rows) (r.kind === 'sku' ? t.skus : t.orders).add(r.value)
+    return t
+  }
+
+  /** Whether a change would depend on an item held in its session; such changes are refused. */
+  blocked(shopId: number, job: Pick<Job, 'sessionId' | 'stock' | 'orders' | 'messages'>): boolean {
+    return dependsOn(this.held(shopId, job.sessionId), job)
+  }
+
   /**
    * Replaces a job whose outcome can't be known with a Log row asking the seller to check it,
    * and shows a notice. It keeps its place in the queue, and nothing of it is written again.
@@ -628,6 +666,7 @@ export class Outbox {
     }
     this.db.prepare(`UPDATE outbox SET op = ?, job = ?, fence = ?, attempts = 0, plans = NULL, last_error = ? WHERE id = ?`)
       .run(check.op, JSON.stringify(check), newFence(), `held: ${what}`.slice(0, 500), row.id)
+    this.addHolds(row.shop_id, job.sessionId, t, row.id)
     this.setNotice(row.shop_id, 'Sheet changed: check the Log', 30 * 60000)
     log.warn('job.held', { job: row.id, shop: row.shop_id, what })
     return check
@@ -692,6 +731,20 @@ export class Outbox {
    * what they'd write depends on how it turned out. Independent ones run.
    */
   adoptLegacyJobs(): number {
+    // One transaction: a restart part way through must not find the first job held and the
+    // ones depending on it not yet converted.
+    return this.db.transaction(() => this.adoptLegacyJobsNow())()
+  }
+
+  private adoptLegacyJobsNow(): number {
+    // Checks saved by the previous version name what they held only in the job: save those as
+    // holds too, so a dependent left unconverted (or queued since) is still held.
+    const checks = this.db.prepare(`SELECT id, shop_id, session_id, job FROM outbox WHERE json_extract(job, '$.held') IS NOT NULL`).all() as
+      { id: number; shop_id: number; session_id: number | null; job: string }[]
+    for (const c of checks) {
+      const j = JSON.parse(c.job) as Job
+      this.addHolds(c.shop_id, j.sessionId ?? c.session_id, { skus: new Set(j.held?.skus ?? []), orders: new Set(j.held?.orders ?? []) }, c.id)
+    }
     const firsts = new Set((this.db.prepare(`SELECT MIN(id) id FROM outbox WHERE status = 'waiting' GROUP BY shop_id`).all() as { id: number }[]).map(r => r.id))
     const unfenced = this.db.prepare(`SELECT id FROM outbox WHERE status = 'waiting' AND op IS NOT NULL AND fence IS NULL ORDER BY id`).all() as { id: number }[]
     for (const r of unfenced) {
@@ -703,6 +756,10 @@ export class Outbox {
     // held one turned out, so it is held as well. null: a held job was unreadable, so all are.
     const uncertain = new Map<number, Touches | null>()
     for (const r of rows) {
+      if (!uncertain.has(r.shop_id)) {
+        const h = this.held(r.shop_id, r.session_id)
+        if (h.skus.size || h.orders.size) uncertain.set(r.shop_id, h)
+      }
       let old: LegacyJob | null = null
       try { old = JSON.parse(r.job) as LegacyJob } catch { /* unreadable: checked by hand */ }
       const what = describeLegacy(old ?? {})
@@ -716,7 +773,10 @@ export class Outbox {
       }
       const op = newOp()
       const job: Job = { ...legacyJob(old, how, r.session_id, nowText(new Date(this.now())), what, dependent), v: JOB_VERSION, op }
-      if (how === 'check' && t) job.held = { skus: [...t.skus], orders: [...t.orders] }
+      if (how === 'check' && t) {
+        job.held = { skus: [...t.skus], orders: [...t.orders] }
+        this.addHolds(r.shop_id, r.session_id, t, r.id)
+      }
       const held = job.log.some(e => e.event === 'check')
       this.db.prepare(`UPDATE outbox SET op = ?, job = ?, fence = ?, attempts = 0, plans = NULL, tries = 0, next_try_at = ?, last_error = ? WHERE id = ?`)
         .run(op, JSON.stringify(job), newFence(), this.now(), `from an older version (${how}${held ? ', held' : ''}): ${what}`.slice(0, 500), r.id)
@@ -794,7 +854,23 @@ const dependentText = (what: string) =>
   `Not written: "${what}" came after a change that needs checking. Check the Sheet, then redo it by hand if it's still needed.`
 
 /** The SKUs (by key) and orders (normalised) a job reads or writes. */
-interface Touches { skus: Set<string>; orders: Set<string> }
+export interface Touches { skus: Set<string>; orders: Set<string> }
+
+/**
+ * Whether a change depends on how held jobs turned out: it changes a held SKU (its stock or
+ * Picked cells), or it writes what follows from a held order's counts (its Status or Note, or
+ * a message about it). A pick of another SKU in a held order doesn't.
+ */
+export function dependsOn(held: Touches, job: Pick<Job, 'stock' | 'orders' | 'messages'>): boolean {
+  if (!held.skus.size && !held.orders.size) return false
+  for (const s of job.stock ?? []) if (held.skus.has(skuKey(s.sku))) return true
+  for (const o of job.orders ?? []) {
+    if (held.skus.has(skuKey(o.sku))) return true
+    if ((o.status !== undefined || o.note !== undefined || o.setPicked !== undefined) && held.orders.has(norm(o.orderNo))) return true
+  }
+  for (const m of job.messages ?? []) if (held.orders.has(norm(m.Order))) return true
+  return false
+}
 
 function touches(job: Job): Touches {
   const t: Touches = { skus: new Set(), orders: new Set() }

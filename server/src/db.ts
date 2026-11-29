@@ -113,6 +113,18 @@ CREATE TABLE IF NOT EXISTS receipts (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (device_id, key)
 );
+-- Items (SKU keys, normalised order numbers) a held job touched, for its session: a later
+-- change to one waits for the seller to check the Log and start a new session. Saved in the
+-- transaction that holds the job, so a restart can't lose them.
+CREATE TABLE IF NOT EXISTS holds (
+  shop_id INTEGER NOT NULL,
+  session_id INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL,
+  value TEXT NOT NULL,
+  job_id INTEGER,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (shop_id, session_id, kind, value)
+);
 CREATE INDEX IF NOT EXISTS outbox_shop ON outbox(shop_id, status, id);
 CREATE INDEX IF NOT EXISTS picks_session ON picks(session_id, position);
 CREATE INDEX IF NOT EXISTS lines_session ON lines(session_id);

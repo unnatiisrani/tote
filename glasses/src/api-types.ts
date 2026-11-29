@@ -16,6 +16,11 @@ export interface PickView {
   /** Units found on a short shelf; null until the pick is short. */
   found: number | null
   status: PickStatus
+  /**
+   * An upgrade held this SKU for the seller to check in the Log (an older Tote may or may not
+   * have written a change to it). Taps on it are refused until the next session.
+   */
+  held?: boolean
   /** On hand in the Sheet when the session started; null for an unknown SKU. */
   sheetOnHand: number | null
   /** False when the SKU isn't in Stock. Such a pick changes no stock. */
@@ -40,6 +45,8 @@ export interface OrderView {
   /** Customer first name, for the lens only. */
   first: string
   status: OrderStatus
+  /** An open order that waits for the next session: a change it depends on is held for a check. */
+  held?: boolean
   /** True when any line got less than it needs. */
   isShort: boolean
   lines: OrderLineView[]
