@@ -738,6 +738,120 @@ describe('Sheet writes land exactly once, on the right rows', () => {
   })
 })
 
+describe('a pick change the Sheet refuses', () => {
+  let w: World
+  beforeEach(() => { w = world() })
+  /** The seller renames Blue mug in Stock mid-session, so a write to it is refused. */
+  const renameMug = () => {
+    const g = w.sheets.tab(TABS.stock)
+    g[g.findIndex(r => r[0] === 'MUG-BLU')][0] = 'MUG-BLUE'
+  }
+  const countsNote = () => {
+    w.ai.draftNote = async input => {
+      w.ai.inputs.push(input)
+      return { message: `Hi {customer}, ${input.missing.map(m => `${m.missing} ${m.item}`).join(', ')} missing.`, source: 'claude' as const }
+    }
+  }
+
+  it('drafts the notes again from the restored counts when a recount is refused', async () => {
+    countsNote()
+    await w.tote.startSession(w.device)
+    const mug = pickBySku(w, 'MUG-BLU')
+    w.tote.shortPick(w.device, mug.id, 2) // #1043 gets one of two
+    await Promise.all([...w.tote.drafts])
+    await drain(w)
+    w.tote.shortPick(w.device, mug.id, 0) // a recount to none: #1041 and #1043 both short
+    await Promise.all([...w.tote.drafts])
+    expect(w.tote.state(w.device).notes.map(n => n.message)).toEqual(['Hi Meera, 1 Blue mug missing.', 'Hi Ananya, 2 Blue mug missing.'])
+    renameMug()
+    expect(await w.outbox.runOnce(1)).toBe('failed') // the recount is refused
+    await Promise.all([...w.tote.drafts])
+    expect(pickBySku(w, 'MUG-BLU')).toMatchObject({ status: 'short', found: 2 })
+    const notes = w.tote.state(w.device).notes
+    expect(notes.map(n => [n.orderNo, n.status, n.message])).toEqual([['#1043', 'ready', 'Hi Ananya, 1 Blue mug missing.']])
+    w.tote.decideNote(w.device, notes[0].id, 'approved')
+    await drain(w)
+    expect(String(w.sheets.rows(TABS.messages).at(-1)![4])).toMatch(/^Hi Ananya, 1 Blue mug missing\./)
+  })
+
+  it('refuses a note decision while a pick change to its order is on its way', async () => {
+    countsNote()
+    await w.tote.startSession(w.device)
+    const mug = pickBySku(w, 'MUG-BLU')
+    w.tote.shortPick(w.device, mug.id, 2)
+    await Promise.all([...w.tote.drafts])
+    await drain(w)
+    w.tote.shortPick(w.device, mug.id, 0)
+    await Promise.all([...w.tote.drafts])
+    const note = w.tote.state(w.device).notes.find(n => n.orderNo === '#1043')!
+    expect(() => w.tote.decideNote(w.device, note.id, 'approved')).toThrow('Saving picks. Tap again in a moment')
+    renameMug()
+    expect(await w.outbox.runOnce(1)).toBe('failed')
+    await Promise.all([...w.tote.drafts])
+    // Drafted again from the count the Sheet has; that draft is what gets approved.
+    const redrafted = w.tote.state(w.device).notes.find(n => n.orderNo === '#1043')!
+    expect(redrafted.message).toBe('Hi Ananya, 1 Blue mug missing.')
+    w.tote.decideNote(w.device, redrafted.id, 'approved')
+    await drain(w)
+    expect(w.sheets.rows(TABS.messages).map(r => String(r[4]).split('\n')[0])).toEqual(['Hi Ananya, 1 Blue mug missing.'])
+  })
+
+  it('keeps packing and Finish off a pick still on its way, and goes back to picking when it is refused', async () => {
+    await w.tote.startSession(w.device)
+    for (const p of w.tote.state(w.device).picks) if (p.sku !== 'MUG-BLU') w.tote.togglePick(w.device, p.id, 'picked')
+    await drain(w)
+    w.tote.togglePick(w.device, pickBySku(w, 'MUG-BLU').id, 'picked') // all three mugs, not written yet
+    const s = w.tote.startPacking(w.device, sessionOf(w))
+    const id = (no: string) => s.orders.find(o => o.orderNo === no)!.id
+    expect(() => w.tote.orderPacked(w.device, id('#1041'))).toThrow('Saving picks. Tap again in a moment')
+    expect(() => w.tote.orderPacked(w.device, id('#1043'))).toThrow('Saving picks. Tap again in a moment')
+    w.tote.orderPacked(w.device, id('#1042')) // no mug in it: it packs while the mug pick waits
+    await expect(w.tote.finish(w.device, sessionOf(w))).rejects.toThrow('Saving picks. Tap again in a moment')
+    renameMug()
+    expect(await w.outbox.runOnce(1)).toBe('failed') // the mug pick
+    await drain(w)
+    const after = w.tote.state(w.device)
+    expect(after.phase).toBe('picking')
+    expect(pickBySku(w, 'MUG-BLU').status).toBe('open')
+    expect(after.orders.filter(o => o.status !== 'open').map(o => o.orderNo)).toEqual(['#1042'])
+    expect(w.sheets.orderCell('#1041', 'MUG-BLU', 'Status')).toBe('')
+    expect(w.sheets.orderCell('#1043', 'MUG-BLU', 'Status')).toBe('')
+    expect(w.sheets.orderCell('#1042', 'CDL-SND', 'Status')).toBe('Packed')
+    expect(() => w.tote.orderPacked(w.device, id('#1041'))).toThrow('not_packing')
+    // The seller puts the SKU back and picks the mugs again: Finish counts what the Sheet got.
+    const g = w.sheets.tab(TABS.stock)
+    g[g.findIndex(r => r[0] === 'MUG-BLUE')][0] = 'MUG-BLU'
+    w.tote.togglePick(w.device, pickBySku(w, 'MUG-BLU').id, 'picked')
+    await drain(w)
+    w.tote.startPacking(w.device, sessionOf(w))
+    for (const o of w.tote.state(w.device).orders) if (o.status === 'open') w.tote.orderPacked(w.device, o.id)
+    const fin = await w.tote.finish(w.device, sessionOf(w))
+    expect(fin.summary).toMatchObject({ packed: 6, short: 0, unitsPicked: 17, unitsNeeded: 17 })
+  })
+
+  it('waits a moment for an order\'s last pick to land before packing it, then refuses', async () => {
+    w = world({ finishWaitMs: 8000 })
+    await w.tote.startSession(w.device)
+    for (const p of w.tote.state(w.device).picks) w.tote.togglePick(w.device, p.id, 'picked')
+    const s = w.tote.startPacking(w.device, sessionOf(w))
+    const jute = s.orders.find(o => o.orderNo === '#1044')!
+    // The Sheet doesn't answer within the wait: the tap is refused and nothing is marked.
+    const late = w.tote.settleOrder(w.device, { orderId: jute.id })
+    w.clock.t += 3001
+    await late
+    expect(() => w.tote.orderPacked(w.device, jute.id)).toThrow('Saving picks. Tap again in a moment')
+    expect(w.tote.state(w.device).orders.find(o => o.id === jute.id)!.status).toBe('open')
+    // The Sheet is slow but answers within the wait: the tap packs.
+    let settled = false
+    const wait = w.tote.settleOrder(w.device, { orderId: jute.id }).then(() => { settled = true })
+    await new Promise(r => setTimeout(r, 200))
+    expect(settled).toBe(false)
+    await drain(w)
+    await wait
+    expect(w.tote.orderPacked(w.device, jute.id).orders.find(o => o.id === jute.id)!.status).toBe('packed')
+  })
+})
+
 describe('upgrading from an older database', () => {
   let w: World
   beforeEach(() => { w = world() })

@@ -247,7 +247,7 @@ describe('glasses API', () => {
   })
 
   it('does not repeat a short or a finish when the server stopped before saving the answer', async () => {
-    const { app, db } = server()
+    const { app, db, outbox } = server()
     const t = await pair(app)
     const s = await (await app.request('/api/session/start', { method: 'POST', ...auth(t) })).json() as { sessionId: number; picks: { id: number; sku: string }[] }
     const mug = s.picks.find(p => p.sku === 'MUG-BLU')!
@@ -269,6 +269,8 @@ describe('glasses API', () => {
     for (const p of s.picks.filter(p => p.sku !== 'MUG-BLU')) {
       await app.request(`/api/picks/${p.id}/toggle`, { method: 'POST', body: JSON.stringify({ to: 'picked' }), headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t}` } })
     }
+    // Finish waits for the picks to land in the Sheet.
+    for (let i = 0; i < 50 && (await outbox.runOnce(1)) !== 'empty'; i++) { /* every queued write */ }
     const session = JSON.stringify({ sessionId: s.sessionId })
     expect((await app.request('/api/session/pack', { method: 'POST', body: session, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t}` } })).status).toBe(200)
     const finish = () => app.request('/api/session/finish', { method: 'POST', body: session, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t}`, 'Idempotency-Key': 'k-finish' } })
@@ -299,6 +301,7 @@ describe('glasses API', () => {
 
     const a = await (await post('/api/session/start', {})).json() as Session
     await pickAll(a)
+    await drain() // packing an order waits for its picks to land
     const packedA = await post('/api/session/pack', { sessionId: a.sessionId }, 'k-pack-a')
     expect(packedA.status).toBe(200)
     const firstOrder = (await packedA.json() as { orders: { id: number }[] }).orders[0]

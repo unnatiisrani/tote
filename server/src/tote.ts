@@ -30,6 +30,10 @@ interface NoteRow { id: number; order_id: number; message: string; source: 'clau
 const STALE_DEVICE_MS = 10 * 60 * 1000
 /** How long after Finish the lens can refresh that session's summary (lastSummary). */
 const FINISHED_KEEP_MS = 10 * 60 * 1000
+/** Finish waits this long, at most, for queued pick changes to land before it refuses. */
+const SETTLE_WAIT_MS = 3000
+/** On the lens when packing, a note or Finish has to wait for a pick change to land. */
+const PICKS_PENDING = 'Saving picks. Tap again in a moment'
 
 /** The Reorder list for the lens, from what the Finish write found: lowest On hand first. */
 function reorderNames(result: JobResult): string[] {
@@ -97,10 +101,82 @@ export class Tote {
     if (!row) return
     const c: PickTarget = row.confirmed ? JSON.parse(row.confirmed) : { id: target.id, status: 'open', op: null, found: null, lines: {} }
     this.db.prepare(`UPDATE picks SET status = ?, last_op = ?, found = ? WHERE id = ?`).run(c.status, c.op, c.found, target.id)
+    const lines = this.db.prepare(`SELECT id, order_id FROM lines WHERE pick_id = ?`).all(target.id) as { id: number; order_id: number }[]
     const setLine = this.db.prepare(`UPDATE lines SET picked_now = ? WHERE id = ?`)
-    for (const l of this.db.prepare(`SELECT id FROM lines WHERE pick_id = ?`).all(target.id) as { id: number }[]) setLine.run(c.lines[String(l.id)] ?? 0, l.id)
+    for (const l of lines) setLine.run(c.lines[String(l.id)] ?? 0, l.id)
+    // The orders' notes follow the restored counts, as after a recount: a draft written for the
+    // refused change is drafted again, or dropped when its order is no longer short.
+    const drafts: { orderId: number; attempt: string }[] = []
+    for (const orderId of new Set(lines.map(l => l.order_id))) {
+      if (this.orderIsShort(orderId)) {
+        const attempt = this.markDrafting(orderId)
+        if (attempt) drafts.push({ orderId, attempt })
+      } else {
+        this.db.prepare(`DELETE FROM notes WHERE order_id = ? AND status IN ('drafting','ready')`).run(orderId)
+      }
+    }
+    // A pick that is open again must be picked before packing, so the session goes back to picking.
+    if (c.status === 'open') this.db.prepare(`UPDATE sessions SET phase = 'picking' WHERE id = ? AND phase = 'packing'`).run(row.session_id)
     this.bump(row.session_id)
-    log.warn('pick.restored', { shop: shopId, pick: target.id, job: jobId, status: c.status })
+    // Drafting starts once this transaction has committed; a draft for an attempt that never
+    // committed is discarded, since only the note's current attempt may fill it.
+    queueMicrotask(() => { for (const d of drafts) this.dispatchDraft(row.session_id, d.orderId, d.attempt) })
+    log.warn('pick.restored', { shop: shopId, pick: target.id, job: jobId, status: c.status, redrafted: drafts.length })
+  }
+
+  /**
+   * The newest queued change to one of the session's picks that touches these orders (any
+   * order when none are given), or null. Packing an order, deciding its note and Finish wait
+   * until these have landed: if the Sheet refuses one, its pick, the orders' counts and their
+   * notes go back to what the Sheet has, so nothing may be built on it before then.
+   */
+  private pendingPickJob(shopId: number, sessionId: number, orderNos?: string[]): number | null {
+    const want = orderNos ? new Set(orderNos) : null
+    const rows = this.db.prepare(`SELECT id, job FROM outbox WHERE shop_id = ? AND session_id = ? AND status = 'waiting' ORDER BY id DESC`)
+      .all(shopId, sessionId) as { id: number; job: string }[]
+    for (const r of rows) {
+      const touched = this.pickJobOrders(JSON.parse(r.job) as Job)
+      if (touched && (!want || touched.some(o => want.has(o)))) return r.id
+    }
+    return null
+  }
+
+  /** The orders a queued pick, undo, short or check touches; null for any other job. */
+  private pickJobOrders(job: Job): string[] | null {
+    if (job.pick) {
+      return (this.db.prepare(`SELECT DISTINCT o.order_no FROM lines l JOIN orders o ON o.id = l.order_id WHERE l.pick_id = ?`).all(job.pick.id) as { order_no: string }[])
+        .map(r => r.order_no)
+    }
+    if (job.kind === 'pick' || job.kind === 'unpick' || job.kind === 'short' || job.kind === 'check') {
+      return [...(job.orders ?? []).map(o => o.orderNo), ...(job.held?.orders ?? [])]
+    }
+    return null
+  }
+
+  /**
+   * Before packing an order or deciding its note: waits a moment for queued pick changes to
+   * that order to land, so a tap right after the last pick isn't refused while the Sheet is
+   * merely slow. The action itself still refuses if one is waiting after this.
+   */
+  async settleOrder(device: Device, by: { orderId: number } | { noteId: number }): Promise<void> {
+    const ms = Math.min(SETTLE_WAIT_MS, this.finishWaitMs)
+    if (ms <= 0) return
+    const row = ('orderId' in by
+      ? this.db.prepare(`SELECT o.order_no, o.session_id FROM orders o JOIN sessions s ON s.id = o.session_id WHERE o.id = ? AND s.shop_id = ?`).get(by.orderId, device.shopId)
+      : this.db.prepare(`SELECT o.order_no, o.session_id FROM notes n JOIN orders o ON o.id = n.order_id JOIN sessions s ON s.id = o.session_id WHERE n.id = ? AND s.shop_id = ?`).get(by.noteId, device.shopId)) as
+      { order_no: string; session_id: number } | undefined
+    if (row) await this.picksSettled(device.shopId, row.session_id, [row.order_no], ms)
+  }
+
+  /** Waits up to `ms` for the session's queued pick changes to these orders to land; true when none is left. */
+  private async picksSettled(shopId: number, sessionId: number, orderNos: string[] | undefined, ms: number): Promise<boolean> {
+    const until = this.now() + ms
+    for (;;) {
+      const id = this.pendingPickJob(shopId, sessionId, orderNos)
+      if (id === null) return true
+      if (this.now() >= until) return false
+      await this.outbox.waitFor(id, until - this.now())
+    }
   }
 
   // ---------- shops ----------
@@ -540,6 +616,9 @@ export class Tote {
     const order = this.db.prepare(`SELECT * FROM orders WHERE id = ? AND session_id = ?`).get(orderId, session.id) as OrderRowDb | undefined
     if (!order) throw new ToteError(404, 'no_order')
     if (order.status !== 'open') return this.state(device)
+    // Packed and Short are written from what was picked: a pick change still on its way, which
+    // the Sheet may refuse, would leave the order marked from counts the Sheet never got.
+    if (this.pendingPickJob(device.shopId, session.id, [order.order_no]) !== null) throw new ToteError(409, 'picks_pending', PICKS_PENDING)
     const lines = this.db.prepare(`SELECT * FROM lines WHERE order_id = ? ORDER BY position`).all(orderId) as LineRow[]
     const shortLines = lines.filter(l => l.picked_before + l.picked_now < l.qty)
     const status = shortLines.length ? 'short' : 'packed'
@@ -580,6 +659,9 @@ export class Tote {
     if (!note) throw new ToteError(404, 'no_note')
     if (note.status === 'approved' || note.status === 'skipped') return this.state(device)
     if (note.status === 'drafting') throw new ToteError(409, 'drafting', 'Drafting the note...')
+    // The note is about the order's counts: if a pick change on its way is refused, the note is
+    // drafted again from the counts the Sheet has, so it can't be decided before then.
+    if (this.pendingPickJob(device.shopId, session.id, [note.order_no]) !== null) throw new ToteError(409, 'picks_pending', PICKS_PENDING)
     const shop = this.shop(device.shopId)
     const text = fillCustomer(note.message, note.customer_first)
     const full = shop.s.signOff ? `${text}\n${shop.s.signOff}` : text
@@ -630,6 +712,14 @@ export class Tote {
    * Reorder tab got. If the Sheet is slow, the lens shows the session's own estimate.
    */
   async finish(device: Device, sessionId: number, key?: string): Promise<{ summary: Summary; state: StateResponse }> {
+    const t0 = this.now()
+    // The summary counts what was picked: wait for queued pick changes to land first, since a
+    // refused one changes the counts (and sends the session back to picking if a pick reopens).
+    const first = this.ownSession(device, this.receipt(device, key)?.sessionId ?? sessionId)
+    if (first.phase === 'packing' && !(await this.picksSettled(device.shopId, first.id, undefined, Math.min(SETTLE_WAIT_MS, this.finishWaitMs)))) {
+      throw new ToteError(409, 'picks_pending', PICKS_PENDING)
+    }
+    // From here on nothing waits until the session is closed, so the checks below still hold then.
     const prior = this.receipt(device, key)
     const session = this.ownSession(device, prior?.sessionId ?? sessionId)
     if (session.phase === 'done') {
@@ -639,6 +729,7 @@ export class Tote {
       return { summary, state: { ...this.state(device), summary } }
     }
     if (session.phase !== 'packing') throw new ToteError(409, 'not_packing')
+    if (this.pendingPickJob(device.shopId, session.id) !== null) throw new ToteError(409, 'picks_pending', PICKS_PENDING)
     const summary = this.summary(session.id)
     const picks = this.picks(session.id)
     const queued = this.db.transaction(() => {
@@ -658,7 +749,9 @@ export class Tote {
     })()
     this.outbox.wake(device.shopId)
     this.previewCache.delete(device.shopId)
-    const done = this.finishWaitMs > 0 ? await this.outbox.waitFor(queued.id, this.finishWaitMs) : this.outbox.jobState(queued.id)
+    // The lens gives Finish 12 s: what the pick wait used comes off this one.
+    const left = this.finishWaitMs > 0 ? Math.max(1000, this.finishWaitMs - (this.now() - t0)) : 0
+    const done = left > 0 ? await this.outbox.waitFor(queued.id, left) : this.outbox.jobState(queued.id)
     // When the write has landed, the summary takes the Reorder list it found.
     const final = this.savedSummary(session.id)
     log.info('session.finish', { shop: device.shopId, session: session.id, sheet: done?.status ?? 'unknown', ...final })

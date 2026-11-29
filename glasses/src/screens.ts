@@ -243,13 +243,17 @@ export function errorFrame(message: string): Frame {
   return { header: 'TOTE', body: [...wrap(message), '', 'Double-tap to close'] }
 }
 
-/** Header override for failures, most urgent first. */
-export function noticeHeader(offline: boolean, state: StateResponse | null): string | null {
+/**
+ * Header override for failures, most urgent first. Writes on their way show once they're 20 s
+ * old, or at once with `waitingNow` (the finished screen: the seller must not sort the Sheet
+ * until they've landed).
+ */
+export function noticeHeader(offline: boolean, state: StateResponse | null, waitingNow = false): string | null {
   if (offline) return 'No connection. Retrying'
   // A notice the seller must act on beats the waiting count; a plain retry doesn't.
   const retrying = state?.notice === 'Sheet not reachable. Retrying'
   if (state?.notice && !retrying) return fit(state.notice)
-  if (state && state.unsaved.waiting > 0 && state.unsaved.oldestAgeSec > 20) {
+  if (state && state.unsaved.waiting > 0 && (waitingNow || state.unsaved.oldestAgeSec > 20)) {
     return `Sheet: ${plural(state.unsaved.waiting, 'change')} waiting`
   }
   if (state?.notice) return fit(state.notice)

@@ -224,9 +224,19 @@ export function createApp(deps: AppDeps) {
     return id
   }
   api.post('/session/pack', async c => c.json(tote.startPacking(dev(c), await sessionParam(c), keyOf(c))))
-  api.post('/orders/:id/packed', c => c.json(tote.orderPacked(dev(c), idParam(c), keyOf(c))))
-  api.post('/notes/:id/approve', c => c.json(tote.decideNote(dev(c), idParam(c), 'approved', keyOf(c))))
-  api.post('/notes/:id/skip', c => c.json(tote.decideNote(dev(c), idParam(c), 'skipped', keyOf(c))))
+  // Packing an order and deciding its note wait a moment for that order's picks to land first.
+  api.post('/orders/:id/packed', async c => {
+    const id = idParam(c)
+    await tote.settleOrder(dev(c), { orderId: id })
+    return c.json(tote.orderPacked(dev(c), id, keyOf(c)))
+  })
+  for (const [path, decision] of [['approve', 'approved'], ['skip', 'skipped']] as const) {
+    api.post(`/notes/:id/${path}`, async c => {
+      const id = idParam(c)
+      await tote.settleOrder(dev(c), { noteId: id })
+      return c.json(tote.decideNote(dev(c), id, decision, keyOf(c)))
+    })
+  }
   api.post('/session/finish', async c => c.json(await tote.finish(dev(c), await sessionParam(c), keyOf(c))))
 
   app.route('/api', api)

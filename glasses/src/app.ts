@@ -110,6 +110,9 @@ export class App {
   private async pair(): Promise<void> {
     this.stopPolling()
     this.api.token = null
+    // A new pairing can be a new server or shop, whose session ids start again.
+    this.state = null
+    this.stateKey = ''
     if (this.pairTimer) clearTimeout(this.pairTimer)
     this.go({ kind: 'pairWait', message: 'Getting a setup code...' })
     try {
@@ -171,6 +174,15 @@ export class App {
   // ───────────────────────── state ─────────────────────────
 
   private applyState(s: StateResponse, force: boolean): void {
+    // An answer older than the one applied changes nothing: a poll sent before a tap's answer,
+    // or a repeat answered from the server's cache for an earlier session. Session ids only grow.
+    const cur = this.state
+    if (cur && cur.sessionId !== null && s.sessionId !== null) {
+      if (s.sessionId < cur.sessionId || (s.sessionId === cur.sessionId && s.version < cur.version)) {
+        log(`stale state for session ${s.sessionId} v${s.version} (have ${cur.sessionId} v${cur.version}): ignored`)
+        return
+      }
+    }
     if (this.screen.kind === 'finished') {
       const last = s.lastSummary
       if (last && JSON.stringify(last) !== JSON.stringify(this.screen.summary)) {
@@ -181,16 +193,29 @@ export class App {
       // Polling on this screen only waits for the Finish write to land.
       if (!last || s.unsaved.waiting === 0) this.stopPolling()
     }
-    const bucket = s.unsaved.waiting > 0 && s.unsaved.oldestAgeSec > 20 ? s.unsaved.waiting : 0
-    const key = `${s.version}|${s.phase}|${s.notice ?? ''}|${bucket}`
+    const waitingNow = this.screen.kind === 'finished' || s.unsaved.oldestAgeSec > 20
+    const bucket = s.unsaved.waiting > 0 && waitingNow ? s.unsaved.waiting : 0
+    const key = `${s.sessionId ?? '-'}|${s.version}|${s.phase}|${s.notice ?? ''}|${bucket}`
     if (!force && key === this.stateKey) return
     this.stateKey = key
+    const before = cur?.sessionId ?? null
     this.state = s
-    // The session ended elsewhere (or was finished): back to ready.
-    // ('done' is left to the finish action, which shows the summary.)
-    if (SESSION_SCREENS.has(this.screen.kind) && s.phase === 'ready' && !this.finishing) {
-      this.go({ kind: 'ready', message: null })
-      return
+    if (SESSION_SCREENS.has(this.screen.kind) && !this.finishing) {
+      // The session ended elsewhere (or was finished): back to ready.
+      // ('done' is left to the finish action, which shows the summary.)
+      if (s.phase === 'ready') {
+        this.go({ kind: 'ready', message: null })
+        return
+      }
+      // The screen follows the server's session and phase: a refused pick reopens picking, and
+      // a newer session replaces whatever an older one left on the lens.
+      const want = s.phase === 'packing' ? 'packing' : s.phase === 'picking' ? 'picking' : null
+      const on = this.screen.kind === 'packing' || this.screen.kind === 'note' ? 'packing' : 'picking'
+      if (want && (want !== on || (before !== null && s.sessionId !== before))) {
+        log(`server has session ${s.sessionId} in ${s.phase}: leaving ${this.screen.kind}`)
+        this.enterSession()
+        return
+      }
     }
     this.clampCursors()
     this.render()
@@ -480,7 +505,7 @@ export class App {
         // The answer says where the server is. A late repeat can come back for a newer session
         // still picking (say, one started since): stay with that, and don't open packing on it.
         const s = stateOf(res)
-        if (!s || s.sessionId !== sessionId || s.phase !== 'packing') {
+        if (!s || s.sessionId !== sessionId || s.phase !== 'packing' || this.state?.sessionId !== sessionId) {
           log(`pack answered session ${s?.sessionId ?? 'none'} in ${s?.phase ?? 'unknown'}: not packing ${sessionId}`)
           void this.pollOnce()
           this.render()
@@ -841,7 +866,7 @@ export class App {
       frame.header = 'DEV ERROR'
       frame.body = [...S.errorFrame(this.devError.text).body]
     } else if (!['boot', 'setup', 'pairWait'].includes(this.screen.kind)) {
-      const notice = S.noticeHeader(this.offline, this.view())
+      const notice = S.noticeHeader(this.offline, this.view(), this.screen.kind === 'finished')
       if (notice) frame.header = notice
     } else if (this.offline) {
       frame.header = 'No connection. Retrying'
