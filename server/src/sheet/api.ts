@@ -97,6 +97,13 @@ export class GoogleSheetsApi implements SheetsApi {
     } catch (err) { throw toSheetError(err) }
   }
 
+  /** Used only by scripts/reset-demo-sheet.ts. Tote itself never clears or deletes. */
+  async batchClear(spreadsheetId: string, ranges: string[]) {
+    try {
+      await this.sheets.spreadsheets.values.batchClear({ spreadsheetId, requestBody: { ranges } })
+    } catch (err) { throw toSheetError(err) }
+  }
+
   async addTabs(spreadsheetId: string, titles: string[]) {
     if (!titles.length) return
     try {
